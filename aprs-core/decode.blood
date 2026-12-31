@@ -1,0 +1,425 @@
+namespace aprs_core
+
+// Decoder for whole APRS lines, as APRS-IS sends them: SRC>DEST,PATH:INFO
+//
+// Lines come from the network and can hold any bytes, so this file reads bytes
+// only through `at` (0 past the end) and cuts text only through `cut` (clamped,
+// and tolerant of broken UTF-8). Nothing here may trap on bad input.
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Position, Object, Item, Message, Status, Weather, Telemetry, Other }
+
+/// One decoded line. Fields that the packet did not carry keep their defaults.
+@derive(Eq)
+pub struct Report {
+    pub kind: Kind = Kind.Other
+    /// The station that sent it, with SSID.
+    pub from: str
+    /// What it is about: the sender, or the name of an object or item.
+    pub name: str
+    pub path: str = ""
+    pub has_pos: bool = false
+    pub lat: f64 = 0.0
+    pub lon: f64 = 0.0
+    pub table: u8 = 47u8
+    pub symbol: u8 = 46u8
+    /// Degrees 1-360, or 0 when unknown.
+    pub course: u64 = 0u64
+    /// km/h, or -1 when unknown.
+    pub speed: f64 = -1.0
+    pub has_alt: bool = false
+    pub alt_m: f64 = 0.0
+    /// False when an object or item was removed by its owner.
+    pub live: bool = true
+    pub text: str = ""
+    pub weather: str = ""
+    /// Messages only.
+    pub to: str = ""
+    pub msg_id: str = ""
+}
+
+priv fn at(b: [u8], i: u64) -> u8 { if i < b.len() { b[i] } else { 0u8 } }
+
+priv fn cut(b: [u8], from: u64, to: u64) -> str {
+    let end = if to < b.len() { to } else { b.len() }
+    if from >= end { return "" }
+    std.text.from_utf8_lossy(b[from..end])
+}
+
+priv fn find(b: [u8], from: u64, c: u8) -> u64 {
+    let i = from
+    while i < b.len() {
+        if b[i] == c { return i }
+        i += 1
+    }
+    b.len()
+}
+
+priv fn is_digit(c: u8) -> bool { c >= 48u8 && c <= 57u8 }
+
+/// Number in `n` characters at `i`; blanks count as zero when `blanks` is set.
+priv fn digits(b: [u8], i: u64, n: u64, blanks: bool) -> Option<u64> {
+    let v = 0u64
+    for k in 0..n {
+        let c = at(b, i + k)
+        if is_digit(c) {
+            v = v * 10 + (c - 48u8).to_u64()
+        } else if blanks && c == 32u8 {
+            v = v * 10
+        } else {
+            return .None
+        }
+    }
+    .Some(v)
+}
+
+/// Base-91 number in `n` characters at `i`.
+priv fn base91(b: [u8], i: u64, n: u64) -> Option<u64> {
+    let v = 0u64
+    for k in 0..n {
+        let c = at(b, i + k)
+        if c < 33u8 || c > 123u8 { return .None }
+        v = v * 91 + (c - 33u8).to_u64()
+    }
+    .Some(v)
+}
+
+pub fn decode_line(line: str) -> Option<Report> {
+    decode_bytes(std.bytes.of_str(line), 0u64)
+}
+
+/// Decodes raw bytes; `depth` limits third-party packets inside packets.
+pub fn decode_bytes(b: [u8], depth: u64) -> Option<Report> {
+    let colon = find(b, 0, 58u8)
+    let gt = find(b, 0, 62u8)
+    if gt == 0 || gt > 9 || colon >= b.len() || gt >= colon { return .None }
+    let from = cut(b, 0, gt)
+    let comma = find(b, gt, 44u8)
+    let dest_end = if comma < colon { comma } else { colon }
+    let r = Report { from: from.clone(), name: from, path: cut(b, gt + 1, colon) }
+    let info = b[colon + 1..]
+    let t = at(info, 0)
+    if t == 33u8 || t == 61u8 {
+        r.kind = .Position
+        position(info, 1, mut r)
+    } else if t == 47u8 || t == 64u8 {
+        r.kind = .Position
+        position(info, 8, mut r)
+    } else if t == 96u8 || t == 39u8 || t == 28u8 || t == 29u8 {
+        r.kind = .Position
+        mic_e(b[gt + 1..dest_end], info, mut r)
+    } else if t == 59u8 {
+        // ;NAME_____*DDHHMMz position. '*' alive, '_' removed
+        let flag = at(info, 10)
+        if flag != 42u8 && flag != 95u8 { return .None }
+        r.kind = .Object
+        r.name = cut(info, 1, 10).trim()
+        r.live = flag == 42u8
+        position(info, 18, mut r)
+    } else if t == 41u8 {
+        // )NAME! position, name is 3 to 9 long
+        let i = 4u64
+        while i < 11 && at(info, i) != 33u8 && at(info, i) != 95u8 { i += 1 }
+        if i >= 11 { return .None }
+        r.kind = .Item
+        r.name = cut(info, 1, i).trim()
+        r.live = at(info, i) == 33u8
+        position(info, i + 1, mut r)
+    } else if t == 58u8 {
+        if at(info, 10) != 58u8 { return .None }
+        r.kind = .Message
+        r.to = cut(info, 1, 10).trim()
+        let end = find(info, 11, 123u8)
+        r.text = cut(info, 11, end).trim()
+        r.msg_id = cut(info, end + 1, info.len()).trim()
+    } else if t == 62u8 {
+        r.kind = .Status
+        let skip = if at(info, 7) == 122u8 && digits(info, 1, 6, false).is_some() { 8u64 } else { 1u64 }
+        r.text = cut(info, skip, info.len()).trim()
+    } else if t == 95u8 {
+        r.kind = .Weather
+        r.weather = weather(info, 9)
+    } else if t == 84u8 {
+        r.kind = .Telemetry
+        r.text = cut(info, 0, info.len())
+    } else if t == 125u8 && depth == 0 {
+        return decode_bytes(info[1..], 1u64)
+    } else {
+        r.text = cut(info, 0, info.len()).trim()
+    }
+    if r.name.is_empty() { return .None }
+    .Some(r)
+}
+
+/// Plain or compressed position at `i`, then the extension and the comment.
+priv fn position(b: [u8], i: u64, mut r: Report) {
+    let c = at(b, i)
+    if is_digit(c) || c == 32u8 { plain(b, i, mut r) } else { compressed(b, i, mut r) }
+}
+
+// DDMM.HHN table DDDMM.HHE symbol
+priv fn plain(b: [u8], i: u64, mut r: Report) {
+    let .Some(lat) = angle(b, i, 2) else { return }
+    let .Some(lon) = angle(b, i + 9, 3) else { return }
+    let ns = at(b, i + 7)
+    let ew = at(b, i + 17)
+    if ns != 78u8 && ns != 83u8 && ns != 110u8 && ns != 115u8 { return }
+    if ew != 69u8 && ew != 87u8 && ew != 101u8 && ew != 119u8 { return }
+    if lat > 90.0 || lon > 180.0 { return }
+    r.lat = if ns == 83u8 || ns == 115u8 { -lat } else { lat }
+    r.lon = if ew == 87u8 || ew == 119u8 { -lon } else { lon }
+    r.has_pos = true
+    r.table = at(b, i + 8)
+    r.symbol = at(b, i + 18)
+    let rest = i + 19
+    if at(b, rest + 3) == 47u8 {
+        let a = digits(b, rest, 3, false)
+        let s = digits(b, rest + 4, 3, false)
+        if a is .Some(course) {
+            if s is .Some(knots) {
+                if r.symbol != 95u8 {
+                    if course <= 360 { r.course = course }
+                    r.speed = knots.to_f64() * 1.852
+                    rest += 7
+                }
+            }
+        }
+    }
+    finish(b, rest, mut r)
+}
+
+/// `deg` digits of degrees, then MM.HH; minutes may be blanked for privacy.
+priv fn angle(b: [u8], i: u64, deg: u64) -> Option<f64> {
+    let d = digits(b, i, deg, false)?
+    let m = digits(b, i + deg, 2, true)?
+    if at(b, i + deg + 2) != 46u8 { return .None }
+    let h = digits(b, i + deg + 3, 2, true)?
+    if m > 59 { return .None }
+    .Some(d.to_f64() + (m.to_f64() + h.to_f64() / 100.0) / 60.0)
+}
+
+// table YYYY XXXX symbol c s T
+priv fn compressed(b: [u8], i: u64, mut r: Report) {
+    let t = at(b, i)
+    let ok = t == 47u8 || t == 92u8 || (t >= 65u8 && t <= 90u8) || (t >= 97u8 && t <= 106u8)
+    if !ok { return }
+    let .Some(y) = base91(b, i + 1, 4) else { return }
+    let .Some(x) = base91(b, i + 5, 4) else { return }
+    let lat = 90.0 - y.to_f64() / 380926.0
+    let lon = x.to_f64() / 190463.0 - 180.0
+    if lat < -90.0 || lon > 180.0 { return }
+    r.lat = lat
+    r.lon = lon
+    r.has_pos = true
+    // Overlay digits 0-9 are sent as a-j in this format.
+    r.table = if t >= 97u8 { t - 49u8 } else { t }
+    r.symbol = at(b, i + 9)
+    let c = at(b, i + 10)
+    let s = at(b, i + 11)
+    let k = at(b, i + 12)
+    if c >= 33u8 && c <= 123u8 && s >= 33u8 && s <= 123u8 && k >= 33u8 && k <= 123u8 {
+        let cv = (c - 33u8).to_u64()
+        let sv = (s - 33u8).to_u64()
+        if ((k - 33u8) & 24u8) == 16u8 {
+            r.has_alt = true
+            r.alt_m = std.f64.pow(1.002, (cv * 91 + sv).to_f64()) * 0.3048
+        } else if cv < 90 {
+            r.course = cv * 4
+            r.speed = (std.f64.pow(1.08, sv.to_f64()) - 1.0) * 1.852
+        }
+    }
+    finish(b, i + 13, mut r)
+}
+
+/// Latitude digit of a Mic-E destination character; blanks count as zero.
+priv fn mic_digit(c: u8) -> Option<u64> {
+    if is_digit(c) { return .Some((c - 48u8).to_u64()) }
+    if c >= 65u8 && c <= 74u8 { return .Some((c - 65u8).to_u64()) }
+    if c >= 80u8 && c <= 89u8 { return .Some((c - 80u8).to_u64()) }
+    if c == 75u8 || c == 76u8 || c == 90u8 { return .Some(0u64) }
+    .None
+}
+
+priv fn mic_e(dest: [u8], b: [u8], mut r: Report) {
+    if b.len() < 9 { return }
+    let d: [u64; 6] = [0u64; 6]
+    for i in 0..6u64 {
+        let .Some(v) = mic_digit(at(dest, i)) else { return }
+        d[i] = v
+    }
+    for i in 1..7u64 { if at(b, i) < 28u8 { return } }
+    let lat = (d[0] * 10 + d[1]).to_f64() + ((d[2] * 10 + d[3]).to_f64() + (d[4] * 10 + d[5]).to_f64() / 100.0) / 60.0
+    let deg = (at(b, 1) - 28u8).to_u64()
+    if at(dest, 4) >= 80u8 { deg += 100 }
+    if deg >= 180 && deg <= 189 { deg -= 80 } else if deg >= 190 && deg <= 199 { deg -= 190 }
+    let min = (at(b, 2) - 28u8).to_u64()
+    if min >= 60 { min -= 60 }
+    let hun = (at(b, 3) - 28u8).to_u64()
+    let lon = deg.to_f64() + (min.to_f64() + hun.to_f64() / 100.0) / 60.0
+    if lat > 90.0 || lon > 180.0 { return }
+    r.lat = if at(dest, 3) >= 80u8 { lat } else { -lat }
+    r.lon = if at(dest, 5) >= 80u8 { -lon } else { lon }
+    r.has_pos = true
+    let sp = (at(b, 4) - 28u8).to_u64()
+    let dc = (at(b, 5) - 28u8).to_u64()
+    let knots = sp * 10 + dc / 10
+    if knots >= 800 { knots -= 800 }
+    let course = (dc % 10) * 100 + (at(b, 6) - 28u8).to_u64()
+    if course >= 400 { course -= 400 }
+    r.speed = knots.to_f64() * 1.852
+    if course <= 360 { r.course = course }
+    r.symbol = at(b, 7)
+    r.table = at(b, 8)
+    // Optional altitude: three base-91 characters and '}', near the start of the text.
+    let from = 9u64
+    for i in 9..12u64 {
+        if at(b, i + 3) == 125u8 {
+            if base91(b, i, 3) is .Some(v) {
+                r.has_alt = true
+                r.alt_m = v.to_f64() - 10000.0
+                from = i + 4
+                break
+            }
+        }
+    }
+    finish(b, from, mut r)
+}
+
+/// Comment text: takes out /A= altitude, and reads weather for weather stations.
+priv fn finish(b: [u8], from: u64, mut r: Report) {
+    if r.symbol == 95u8 {
+        r.weather = weather(b, from)
+        if !r.weather.is_empty() { return }
+    }
+    let i = from
+    while i + 9 <= b.len() {
+        if b[i] == 47u8 && b[i + 1] == 65u8 && b[i + 2] == 61u8 {
+            if digits(b, i + 3, 6, false) is .Some(feet) {
+                r.has_alt = true
+                r.alt_m = feet.to_f64() * 0.3048
+                let text = cut(b, from, i)
+                text.push(cut(b, i + 9, b.len()))
+                r.text = text.trim()
+                return
+            }
+        }
+        i += 1
+    }
+    r.text = cut(b, from, b.len()).trim()
+}
+
+/// Readable summary of a weather report, or "" when there is nothing in it.
+priv fn weather(b: [u8], from: u64) -> str {
+    let out = ""
+    let i = from
+    let wind = 0u64
+    let has_wind = false
+    if at(b, i + 3) == 47u8 {
+        if digits(b, i + 4, 3, false) is .Some(w) { wind = w; has_wind = true }
+        i += 7
+    } else if at(b, i) == 99u8 {
+        if digits(b, i + 5, 3, false) is .Some(w) { wind = w; has_wind = true }
+        i += 8
+    }
+    // Fields are a letter and a fixed count of digits; stop at the first unknown one.
+    while i < b.len() {
+        let c = b[i]
+        let n = if c == 98u8 { 5u64 } else if c == 104u8 { 2u64 } else if c == 103u8 || c == 116u8 || c == 114u8
+            || c == 112u8 || c == 80u8 || c == 76u8 || c == 108u8 || c == 115u8 { 3u64 } else { 0u64 }
+        if n == 0 { break }
+        if c == 116u8 {
+            let below = at(b, i + 1) == 45u8
+            let v = if below { digits(b, i + 2, 2, false) } else { digits(b, i + 1, 3, false) }
+            if v is .Some(f) {
+                let deg_f = if below { -f.to_f64() } else { f.to_f64() }
+                out.push("${one((deg_f - 32.0) / 1.8)} °C  ")
+            }
+        } else if digits(b, i + 1, n, false) is .Some(v) {
+            if c == 104u8 { out.push("${if v == 0 { 100u64 } else { v }} %  ") }
+            if c == 98u8 { out.push("${one(v.to_f64() / 10.0)} hPa  ") }
+            if c == 114u8 && v > 0 { out.push("rain ${one(v.to_f64() * 0.254)} mm/h  ") }
+        }
+        i += n + 1
+    }
+    if has_wind { out.push("wind ${one(wind.to_f64() * 1.609)} km/h") }
+    out.trim()
+}
+
+/// A number with one decimal.
+pub fn one(v: f64) -> str {
+    let neg = v < 0.0
+    let t = ((if neg { -v } else { v }) * 10.0).round().to_u64()
+    "${if neg && t > 0 { "-" } else { "" }}${t / 10}.${t % 10}"
+}
+
+/// Great-circle distance in km and bearing in degrees from a to b.
+pub fn distance(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> (f64, f64) {
+    let k = std.f64.PI / 180.0
+    let (s1, c1) = std.f64.sin_cos(lat1 * k)
+    let (s2, c2) = std.f64.sin_cos(lat2 * k)
+    let (sd, cd) = std.f64.sin_cos((lon2 - lon1) * k)
+    let y = sd * c2
+    let x = c1 * s2 - s1 * c2 * cd
+    let z = s1 * s2 + c1 * c2 * cd
+    let brg = std.f64.atan2(y, x) / k
+    (6371.0 * std.f64.atan2(std.f64.hypot(x, y), z), if brg < 0.0 { brg + 360.0 } else { brg })
+}
+
+priv fn near(a: f64, b: f64) -> bool { a - b < 0.001 && b - a < 0.001 }
+
+test "plain position, course, altitude and overlay symbol" {
+    let .Some(r) = decode_line("VU2ABC-9>APRS,TCPIP*,qAC,T2X:!2836.50N/07712.60E>088/036/A=000328Hello") else { assert false; return }
+    assert r.kind == Kind.Position && r.name == "VU2ABC-9"
+    assert near(r.lat, 28.60833) && near(r.lon, 77.21)
+    assert r.course == 88 && near(r.speed, 66.672)
+    assert r.has_alt && near(r.alt_m, 99.974)
+    assert r.text == "Hello"
+    let .Some(g) = decode_line("X1Y>APRS:=2836.50SI07712.60W&igate") else { assert false; return }
+    assert g.table == 73u8 && g.symbol == 38u8 && g.lat < 0.0 && g.lon < 0.0
+}
+
+test "compressed position from the APRS specification" {
+    let .Some(r) = decode_line("N0X>APRS:=/5L!!<*e7>7P[") else { assert false; return }
+    assert near(r.lat, 49.5) && near(r.lon, -72.75) && r.symbol == 62u8
+    assert r.course == 88 && r.speed > 67.05 && r.speed < 67.15
+}
+
+test "Mic-E position from the APRS specification" {
+    // S32U6T: 33 deg 25.64' N, west. Longitude 12 deg 7.74' W, 20 knots, 251 degrees
+    let .Some(r) = decode_line("N0X>S32U6T:`(_fn\"Oj/>") else { assert false; return }
+    assert r.has_pos && near(r.lat, 33.42733) && near(r.lon, -12.129)
+    assert near(r.speed, 37.04) && r.course == 251
+    assert r.symbol == 106u8 && r.table == 47u8
+}
+
+test "objects, items, messages, weather, third party" {
+    let .Some(o) = decode_line("A1B>APRS:;LEADER   _092345z4903.50N/07201.75W>") else { assert false; return }
+    assert o.kind == Kind.Object && o.name == "LEADER" && !o.live && o.has_pos && o.from == "A1B"
+    let .Some(i) = decode_line("A1B>APRS:)AID #2!4903.50N/07201.75WA") else { assert false; return }
+    assert i.kind == Kind.Item && i.name == "AID #2" && i.live && i.has_pos
+    let .Some(m) = decode_line("A1B>APRS::WU2Z     :Testing{003") else { assert false; return }
+    assert m.to == "WU2Z" && m.text == "Testing" && m.msg_id == "003"
+    let .Some(w) = decode_line("A1B>APRS:!4903.50N/07201.75W_220/004g005t077r000p000P000h50b09900") else { assert false; return }
+    assert w.weather == "25.0 °C  50 %  990.0 hPa  wind 6.4 km/h"
+    let .Some(t) = decode_line("GATE>APRS:}C1D>APRS,TCPIP,GATE*:>on air") else { assert false; return }
+    assert t.from == "C1D" && t.kind == Kind.Status && t.text == "on air"
+}
+
+test "damaged lines never trap" {
+    let base = std.bytes.of_str("A1B>S32U6T,W*:`(_f\"Oj/>xyz}t\n!4903.50N/07201.75W_220/004g005t-07=/5L!!<*e7>7P[;)OBJ")
+    let seed = 12345u64
+    for _ in 0..20000u64 {
+        let v = std.bytes.of_str("A1B>S32U6T,W*:")
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        let types = b"!=/@`';):>_T}\x1c"
+        v.push(types[(seed / 65536) % types.len()])
+        let n = (seed / 1024) % 40
+        for _ in 0..n {
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            let q = seed / 65536
+            v.push(if q % 3 == 0 { (q / 3 % 256).to_u8() } else { base[q / 3 % base.len()] })
+        }
+        let _ = decode_bytes(v, 0u64)
+    }
+    assert decode_line("").is_none() && decode_line(">:").is_none() && decode_line("A>B:").is_some()
+}

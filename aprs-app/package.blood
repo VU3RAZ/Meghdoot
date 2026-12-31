@@ -1,0 +1,9 @@
+Package {
+    name: "aprs_app"
+    version: "1.0.0"
+    entry: "aprs_app.main"
+    // Serial ports are opened with calls the standard library keeps in std.os.Libc, which counts as foreign code.
+    ffi: .Some { value: Ffi { symbols: [] } }
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio]
+    deps: [Dep { name: "aprs_core" }, Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }, Dep { name: "ui.tokens", source: .Blood }, Dep { name: "image", source: .Blood }]
+}

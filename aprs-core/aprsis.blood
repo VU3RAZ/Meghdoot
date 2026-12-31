@@ -1,0 +1,62 @@
+// APRS-IS login: passcode and login line.
+
+namespace aprs_core
+
+// Derive the APRS-IS passcode from a callsign (SSID stripped, uppercased).
+//
+// Reference algorithm (as published by Bob Bruninga / aprs.org): seed the
+// hash with 0x73e2, then XOR the base callsign two characters at a time --
+// the first character shifted left 8 bits, the second as the low byte. An
+// odd trailing character contributes only its high byte. Mask to 15 bits.
+pub fn aprs_passcode(call: str) -> u16 {
+    // Effective length: stop at the first '-' (SSID separator).
+    let len: u64 = call.len()
+    let i: u64 = 0
+    while i < len {
+        if call.byte(i) == 45 {
+            len = i
+            break
+        }
+        i += 1
+    }
+    let hash: u32 = 0x73e2
+    let j: u64 = 0
+    while j < len {
+        let c1: u8 = call.byte(j)
+        let cu1: u8 = if c1 >= 97 && c1 <= 122 { c1 - 32 } else { c1 }
+        hash = hash ^ (cu1.to_u32() << 8)
+        j += 1
+        if j < len {
+            let c2: u8 = call.byte(j)
+            let cu2: u8 = if c2 >= 97 && c2 <= 122 { c2 - 32 } else { c2 }
+            hash = hash ^ cu2.to_u32()
+            j += 1
+        }
+    }
+    (hash & 0x7fff).to_u16()
+}
+
+/// The login line, without the line ending.
+pub fn aprsis_login_line(call: str, send: bool, filter: str) -> str {
+    let pass = if send { "${aprs_passcode(call)}" } else { "-1" }
+    let line = "user ${call} pass ${pass} vers Meghdoot 1.0"
+    if filter.len() > 0 { line.push(" filter ${filter}") }
+    line
+}
+
+test "passcode derivation matches reference algorithm" {
+    assert aprs_passcode("N2PYI-15") == 9353
+    assert aprs_passcode("N2PYI") == 9353
+    assert aprs_passcode("W1AW") == 25988
+    assert aprs_passcode("OE5BWT") == 24241
+    assert aprs_passcode("K7MEM") == 14480
+    assert aprs_passcode("JA1HOG") == 18348
+    assert aprs_passcode("N0CALL") == 13023
+    assert aprs_passcode("VE7RX") == 19189
+    assert aprs_passcode("VU3RAZ") == 22463
+}
+
+test "login line" {
+    assert aprsis_login_line("N0CALL", true, "t/m") == "user N0CALL pass 13023 vers Meghdoot 1.0 filter t/m"
+    assert aprsis_login_line("N0CALL", false, "") == "user N0CALL pass -1 vers Meghdoot 1.0"
+}

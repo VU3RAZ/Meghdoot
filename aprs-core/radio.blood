@@ -1,0 +1,494 @@
+namespace aprs_core
+
+// Radio side: AX.25 frames and the ways a TNC hands them over (KISS, AGWPE, plain text).
+//
+// Bytes come from the air and may be anything. Packets stay bytes here, never text, so that
+// the iGate passes them on unchanged.
+
+const MAX_FRAME: u64 = 1000
+
+/// A frame as an APRS line, "SRC>DEST,VIA*:info". None when it is not an APRS packet.
+pub fn frame_to_line(f: [u8]) -> Option<Vec<u8>> {
+    // Addresses take 7 bytes each; the last one has bit 0 set.
+    let n = 0u64
+    loop {
+        if n >= 10 || n * 7 + 7 > f.len() { return .None }
+        n += 1
+        if f[n * 7 - 1] & 1u8 != 0u8 { break }
+    }
+    let i = n * 7
+    if n < 2 || i + 2 > f.len() { return .None }
+    // Unnumbered information, no layer 3.
+    if f[i] & 0xEFu8 != 0x03u8 || f[i + 1] != 0xF0u8 { return .None }
+    let used = 0u64
+    for k in 2..n { if f[k * 7 + 6] & 0x80u8 != 0u8 { used = k } }
+    let out: Vec<u8> = []
+    if !put_address(mut out, f, 7) { return .None }
+    out.push(62u8)
+    if !put_address(mut out, f, 0) { return .None }
+    for k in 2..n {
+        out.push(44u8)
+        if !put_address(mut out, f, k * 7) { return .None }
+        if k == used { out.push(42u8) }
+    }
+    out.push(58u8)
+    for c in f[i + 2..] {
+        if c == 13u8 || c == 10u8 { break }
+        out.push(c)
+    }
+    .Some(out)
+}
+
+priv fn put_address(mut out: Vec<u8>, f: [u8], from: u64) -> bool {
+    let n = 0u64
+    let ended = false
+    for i in 0..6u64 {
+        let c = f[from + i] >> 1
+        if c == 32u8 { ended = true; continue }
+        let ok = c >= 48u8 && c <= 57u8 || c >= 65u8 && c <= 90u8
+        if ended || !ok { return false }
+        out.push(c)
+        n += 1
+    }
+    let ssid = (f[from + 6] >> 1) & 15u8
+    if ssid > 0u8 {
+        out.push(45u8)
+        if ssid > 9u8 { out.push(49u8) }
+        out.push(48u8 + ssid % 10u8)
+    }
+    n > 0
+}
+
+/// An APRS line as a frame to transmit. None when an address does not fit AX.25.
+pub fn line_to_frame(line: [u8]) -> Option<Vec<u8>> {
+    let gt = find(line, 0, 62u8)
+    let colon = find(line, 0, 58u8)
+    if colon >= line.len() || gt >= colon || line.len() - colon > 257 { return .None }
+    // Parts of "DEST,VIA,VIA"
+    let from: Vec<u64> = [gt + 1]
+    for i in gt + 1..colon { if line[i] == 44u8 { from.push(i + 1) } }
+    if from.len() > 9 { return .None }
+    let used = 0u64
+    for k in 1..from.len() {
+        let end = if k + 1 < from.len() { from[k + 1] - 1 } else { colon }
+        if end > from[k] && line[end - 1] == 42u8 { used = k }
+    }
+    let out: Vec<u8> = []
+    // Command frame: the destination has the top bit, the source has not.
+    if !pack_address(mut out, line[from[0]..if from.len() > 1 { from[1] - 1 } else { colon }], true, false) { return .None }
+    if !pack_address(mut out, line[0..gt], false, from.len() == 1) { return .None }
+    for k in 1..from.len() {
+        let end = if k + 1 < from.len() { from[k + 1] - 1 } else { colon }
+        if end > from[k] && line[end - 1] == 42u8 { end -= 1 }
+        // The top bit says "already repeated". Digipeaters skip such an address.
+        if !pack_address(mut out, line[from[k]..end], k <= used, k + 1 == from.len()) { return .None }
+    }
+    out.push(0x03u8)
+    out.push(0xF0u8)
+    for c in line[colon + 1..] { out.push(c) }
+    .Some(out)
+}
+
+priv fn pack_address(mut out: Vec<u8>, a: [u8], high: bool, last: bool) -> bool {
+    let dash = find(a, 0, 45u8)
+    if dash == 0 || dash > 6 { return false }
+    for i in 0..6u64 {
+        let c = if i < dash { at(a, i) } else { 32u8 }
+        if c >= 97u8 && c <= 122u8 { c -= 32u8 }
+        let ok = c == 32u8 && i >= dash || c >= 48u8 && c <= 57u8 || c >= 65u8 && c <= 90u8
+        if !ok { return false }
+        out.push(c << 1)
+    }
+    let ssid = 0u64
+    if dash < a.len() {
+        let n = a.len() - dash - 1
+        if n == 0 || n > 2 { return false }
+        let .Some(v) = digits(a, dash + 1, n, false) else { return false }
+        if v > 15 { return false }
+        ssid = v
+    }
+    out.push(0x60u8 | (ssid.to_u8() << 1) | (if high { 0x80u8 } else { 0u8 }) | (if last { 1u8 } else { 0u8 }))
+    true
+}
+
+/// Whether text can be a radio callsign: up to 6 letters or digits and an SSID of 0 to 15.
+pub fn radio_call(call: str) -> bool {
+    let out: Vec<u8> = []
+    pack_address(mut out, std.bytes.of_str(call), false, false)
+}
+
+// ---- KISS ----
+
+/// Frame for radio channel `chan` of a KISS TNC.
+pub fn kiss_wrap(chan: u8, frame: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [0xC0u8]
+    let kind = (chan & 15u8) << 4
+    kiss_byte(mut out, kind)
+    for c in frame { kiss_byte(mut out, c) }
+    out.push(0xC0u8)
+    out
+}
+
+priv fn kiss_byte(mut out: Vec<u8>, c: u8) {
+    if c == 0xC0u8 { out.push(0xDBu8); out.push(0xDCu8) }
+    else if c == 0xDBu8 { out.push(0xDBu8); out.push(0xDDu8) }
+    else { out.push(c) }
+}
+
+/// Collects KISS bytes into frames.
+pub struct Kiss { buf: Vec<u8>, escape: bool, over: bool }
+
+pub fn Kiss.new() -> Kiss { Kiss { buf: [], escape: false, over: false } }
+
+/// Takes one byte; gives a frame when it was the last of one.
+pub fn Kiss.take(mut k: Kiss, c: u8) -> Option<Vec<u8>> {
+    if c == 0xC0u8 {
+        // The low half of the first byte is 0 for data from the air.
+        let good = !k.over && k.buf.len() > 1 && k.buf[0] & 15u8 == 0u8
+        let frame: Vec<u8> = []
+        if good { for x in k.buf[1..] { frame.push(x) } }
+        k.buf.clear()
+        k.escape = false
+        k.over = false
+        return if good { .Some(frame) } else { .None }
+    }
+    if c == 0xDBu8 { k.escape = true; return .None }
+    let x = if k.escape && c == 0xDCu8 { 0xC0u8 } else if k.escape && c == 0xDDu8 { 0xDBu8 } else { c }
+    k.escape = false
+    if k.buf.len() >= MAX_FRAME { k.over = true } else { k.buf.push(x) }
+    .None
+}
+
+// ---- AGWPE ----
+
+/// One AGWPE message: a header of 36 bytes, then data.
+pub fn agw_wrap(chan: u8, kind: u8, data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..36u64 { out.push(if i == 0 { chan } else if i == 4 { kind } else { 0u8 }) }
+    out[28] = (data.len() & 255).to_u8()
+    out[29] = ((data.len() >> 8) & 255).to_u8()
+    for c in data { out.push(c) }
+    out
+}
+
+/// Asks for raw frames.
+pub fn agw_raw_on() -> Vec<u8> { agw_wrap(0u8, 107u8, []) }
+
+/// A frame to transmit. Raw data starts with the channel in KISS style.
+pub fn agw_send(chan: u8, frame: [u8]) -> Vec<u8> {
+    let data: Vec<u8> = [chan << 4]
+    for c in frame { data.push(c) }
+    agw_wrap(chan, 75u8, data)
+}
+
+pub enum Agw { More, Skip { used: u64 }, Frame { used: u64, frame: Vec<u8> }, Broken }
+
+/// Looks at the front of what was received.
+pub fn agw_take(b: [u8]) -> Agw {
+    if b.len() < 36 { return .More }
+    let n = b[28].to_u64() | (b[29].to_u64() << 8) | (b[30].to_u64() << 16) | (b[31].to_u64() << 24)
+    if n > 65536 { return .Broken }
+    if b.len() < 36 + n { return .More }
+    if b[4] != 75u8 || n < 2 { return .Skip { used: 36 + n } }
+    let frame: Vec<u8> = []
+    for c in b[37..36 + n] { frame.push(c) }
+    .Frame { used: 36 + n, frame: frame }
+}
+
+// ---- TNC in text mode ----
+
+/// Joins the two forms in which TNCs print a packet: on one line, or the header first.
+pub struct TncText { head: Vec<u8> }
+
+pub fn TncText.new() -> TncText { TncText { head: [] } }
+
+/// Takes a line without its ending; gives a packet when there is one.
+pub fn TncText.take(mut t: TncText, all: [u8]) -> Option<Vec<u8>> {
+    // The TNC's prompt has no line ending, so it sticks to whatever comes next.
+    let skip = 0u64
+    while cut(all, skip, skip + 4) == "cmd:" { skip += 4 }
+    let line = all[skip..]
+    let gt = find(line, 0, 62u8)
+    let colon = find(line, 0, 58u8)
+    let header = colon < line.len() && gt > 0 && gt < 10 && gt < colon && header_ok(line[0..colon])
+    let out: Vec<u8> = []
+    if header {
+        t.head.clear()
+        // "SRC>DEST,VIA <UI>:": what follows a blank is the TNC's own remark.
+        let blank = find(line, 0, 32u8)
+        for c in line[0..if blank < colon { blank } else { colon }] { out.push(c) }
+        out.push(58u8)
+        if colon + 1 >= line.len() { t.head = out; return .None }
+        for c in line[colon + 1..] { out.push(c) }
+        return .Some(out)
+    }
+    if t.head.is_empty() || line.is_empty() { return .None }
+    for c in t.head { out.push(c) }
+    for c in line { out.push(c) }
+    t.head.clear()
+    .Some(out)
+}
+
+priv fn header_ok(h: [u8]) -> bool {
+    let blank = find(h, 0, 32u8)
+    for i in 0..blank {
+        let c = h[i]
+        let ok = c >= 48u8 && c <= 57u8 || c >= 65u8 && c <= 90u8 || c == 62u8 || c == 44u8 || c == 45u8 || c == 42u8
+        if !ok { return false }
+    }
+    true
+}
+
+/// What to type at the TNC to send a line: one entry per command, sent with pauses between.
+pub fn tnc_commands(line: [u8]) -> Vec<str> {
+    let gt = find(line, 0, 62u8)
+    let colon = find(line, 0, 58u8)
+    if colon >= line.len() || gt >= colon { return [] }
+    let comma = find(line, 0, 44u8)
+    let dest = cut(line, gt + 1, if comma < colon { comma } else { colon })
+    let via = if comma < colon { " VIA ${cut(line, comma + 1, colon)}" } else { "" }
+    ["\u{3}", "UNPROTO ${dest}${via}\r", "CONV\r", "${cut(line, colon + 1, line.len())}\r", "\u{3}"]
+}
+
+// ---- iGate ----
+
+const HOUR_NS: u64 = 3600000000000
+const TWICE_NS: u64 = 30000000000
+const MINUTE_NS: u64 = 60000000000
+/// No more than this many packets a minute from the internet to the air.
+const AIR_PER_MINUTE: u64 = 6
+
+pub struct Seen { key: Vec<u8>, at: u64 }
+
+pub struct Gate {
+    /// When each station was last heard by radio, by callsign.
+    air: Map<str, u64>
+    up: Vec<Seen>
+    down: Vec<Seen>
+    pub to_net: u64
+    pub to_air: u64
+}
+
+pub fn Gate.new() -> Gate { Gate { air: Map.new<str, u64>(), up: [], down: [], to_net: 0, to_air: 0 } }
+
+pub fn Gate.on_air(g: Gate, call: str, now: u64) -> bool {
+    match g.air.lookup(call) { .Some(t) => now < t + HOUR_NS, .None => false }
+}
+
+priv fn has(h: [u8], word: str) -> bool {
+    let w = std.bytes.of_str(word)
+    if w.len() > h.len() { return false }
+    for i in 0..h.len() - w.len() + 1 {
+        let same = true
+        for k in 0..w.len() { if h[i + k] != w[k] { same = false; break } }
+        if same { return true }
+    }
+    false
+}
+
+priv fn barred(head: [u8]) -> bool {
+    has(head, "TCPIP") || has(head, "TCPXX") || has(head, "NOGATE") || has(head, "RFONLY")
+}
+
+/// Remembers source, destination and text, and says whether they are new within 30 seconds.
+priv fn is_new(mut seen: Vec<Seen>, line: [u8], now: u64) -> bool {
+    let colon = find(line, 0, 58u8)
+    let comma = find(line, 0, 44u8)
+    let key: Vec<u8> = []
+    for c in line[0..if comma < colon { comma } else { colon }] { key.push(c) }
+    for c in line[colon..] { key.push(c) }
+    let old = 0u64
+    while old < seen.len() && now >= seen[old].at + TWICE_NS { old += 1 }
+    if old > 0 { seen.drop_front(old) }
+    let known = seen.any { s => s.key == key }
+    if known { return false }
+    seen.push(Seen { key: key, at: now })
+    true
+}
+
+/// Notes a packet heard by radio. True when its sender was on the air itself.
+pub fn Gate.heard(mut g: Gate, line: [u8], now: u64) -> bool {
+    let colon = find(line, 0, 58u8)
+    let gt = find(line, 0, 62u8)
+    if gt >= colon || colon >= line.len() || at(line, colon + 1) == 125u8 || has(line[0..colon], "TCPIP") { return false }
+    let call = std.text.ascii_upper_str(cut(line, 0, gt))
+    g.air.insert(call, now)
+    true
+}
+
+/// A packet from the air, made ready for APRS-IS. None when it must stay off the internet.
+/// `both` says whether this iGate also sends from the internet to the air.
+pub fn Gate.from_air(mut g: Gate, line: [u8], me: str, both: bool, now: u64) -> Option<Vec<u8>> {
+    let from = 0u64
+    // A packet inside a packet: only the inner one counts, unless it came from the internet.
+    loop {
+        let rest = line[from..]
+        let c = find(rest, 0, 58u8)
+        if c + 1 >= rest.len() || barred(rest[0..c]) { return .None }
+        if rest[c + 1] != 125u8 { break }
+        from += c + 2
+    }
+    let p = line[from..]
+    let colon = find(p, 0, 58u8)
+    let gt = find(p, 0, 62u8)
+    if gt == 0 || gt >= colon || p[colon + 1] == 63u8 { return .None }
+    if std.text.eq_ignore_ascii_case(cut(p, 0, gt), me) || !is_new(mut g.up, p, now) { return .None }
+    let out: Vec<u8> = []
+    for c in p[0..colon] { out.push(c) }
+    for c in std.bytes.of_str(if both { ",qAR,${me}" } else { ",qAO,${me}" }) { out.push(c) }
+    for c in p[colon..] { out.push(c) }
+    g.to_net += 1
+    .Some(out)
+}
+
+/// A packet from APRS-IS, made ready for the air: messages only, to a station heard by radio
+/// within the hour, from one that was not.
+pub fn Gate.from_net(mut g: Gate, line: [u8], me: str, path: str, now: u64) -> Option<Vec<u8>> {
+    let colon = find(line, 0, 58u8)
+    let gt = find(line, 0, 62u8)
+    if colon + 1 >= line.len() || gt == 0 || gt >= colon { return .None }
+    let head = line[0..colon]
+    if has(head, "TCPXX") || has(head, "NOGATE") || has(head, "RFONLY") || has(head, "qAX") { return .None }
+    let info = line[colon + 1..]
+    if at(info, 0) != 58u8 || at(info, 10) != 58u8 || info.len() > 100 { return .None }
+    let to = std.text.ascii_upper_str(cut(info, 1, 10).trim())
+    let from = std.text.ascii_upper_str(cut(line, 0, gt))
+    if std.text.eq_ignore_ascii_case(from, me) || std.text.eq_ignore_ascii_case(to, me) { return .None }
+    if !g.on_air(to, now) || g.on_air(from, now) { return .None }
+    // Limit first, so that a packet left out now may still go when it is repeated.
+    let recent = 0u64
+    for s in g.down { if now < s.at + MINUTE_NS { recent += 1 } }
+    if recent >= AIR_PER_MINUTE { return .None }
+    for s in g.down { if now < s.at + TWICE_NS && s.key == line_key(line) { return .None } }
+    let old = 0u64
+    while old < g.down.len() && now >= g.down[old].at + MINUTE_NS { old += 1 }
+    if old > 0 { g.down.drop_front(old) }
+    g.down.push(Seen { key: line_key(line), at: now })
+    let comma = find(line, 0, 44u8)
+    let dest = cut(line, gt + 1, if comma < colon { comma } else { colon })
+    let out: Vec<u8> = []
+    let via = if path.is_empty() { "" } else { ",${path}" }
+    for c in std.bytes.of_str("${me}>APZBLD${via}:}${from}>${dest},TCPIP,${me}*:") { out.push(c) }
+    for c in info { out.push(c) }
+    g.to_air += 1
+    .Some(out)
+}
+
+priv fn line_key(line: [u8]) -> Vec<u8> {
+    let key: Vec<u8> = []
+    for c in line[0..find(line, 0, 62u8)] { key.push(c) }
+    for c in line[find(line, 0, 58u8)..] { key.push(c) }
+    key
+}
+
+// ---- tests ----
+
+priv fn b(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in std.bytes.of_str(s) { out.push(c) }
+    out
+}
+priv fn text(v: Option<Vec<u8>>) -> str { match v { .Some(x) => std.text.from_utf8_lossy(x), .None => "none" } }
+
+test "frames there and back" {
+    for s in ["VU3RAZ-9>APZBLD,WIDE1-1,WIDE2-1:=hello", "A1B>APRS:x", "VU2AB>APRS,VU2CD-15*,WIDE2-1:>hi", "VU2AB>APRS,VU2CD,WIDE1*,WIDE2-2:>hi"] {
+        let .Some(f) = line_to_frame(b(s)) else { assert false; return }
+        assert text(frame_to_line(f)) == s
+    }
+    // Fresh hops must not carry the "already repeated" bit, or no digipeater will act on them.
+    let .Some(f) = line_to_frame(b("VU3RAZ>APZBLD,WIDE1-1,WIDE2-1:x")) else { assert false; return }
+    assert f[6] == 0xE0u8 && f[13] == 0x60u8 && f[20] == 0x62u8 && f[27] == 0x63u8
+    assert line_to_frame(b("TOOLONG1>APRS:x")).is_none() && line_to_frame(b("A>B-16:x")).is_none() && line_to_frame(b("A>B")).is_none()
+    assert radio_call("VU3RAZ-9") && !radio_call("VU3RAZ-A") && !radio_call("")
+}
+
+test "kiss keeps special bytes" {
+    let raw: Vec<u8> = [1u8, 0xC0u8, 2u8, 0xDBu8, 3u8]
+    let k = Kiss.new()
+    let n = 0u64
+    for c in kiss_wrap(0u8, raw) { if k.take(c) is .Some(f) { n += 1; assert f == raw } }
+    assert n == 1
+    for c in kiss_wrap(2u8, [1u8]) { let _ = k.take(c) }
+    // Settings coming back are not packets.
+    for c in [0xC0u8, 0x06u8, 1u8, 0xC0u8] { assert k.take(c).is_none() }
+    for i in 0..5000u64 { assert k.take((i % 191).to_u8()).is_none() }
+    assert k.take(0xC0u8).is_none()
+}
+
+test "agwpe messages" {
+    let m = agw_send(1u8, [9u8, 8u8])
+    assert m.len() == 39 && m[0] == 1u8 && m[4] == 75u8 && m[28] == 3u8 && m[36] == 16u8
+    match agw_take(m) { .Frame { used, frame } => { assert used == 39 && frame.len() == 2 && frame[0] == 9u8 }, _ => { assert false } }
+    assert agw_take(m[0..38]) is .More
+    assert agw_take(agw_raw_on()) is .Skip { .. }
+    let bad = agw_raw_on()
+    bad[31] = 255u8
+    assert agw_take(bad) is .Broken
+}
+
+test "text from a tnc" {
+    let t = TncText.new()
+    assert text(t.take(b("VU2AB>APRS,WIDE1-1*:!data: here"))) == "VU2AB>APRS,WIDE1-1*:!data: here"
+    assert t.take(b("VU2AB>APRS,WIDE1-1 <UI>:")).is_none()
+    assert text(t.take(b(">status"))) == "VU2AB>APRS,WIDE1-1:>status"
+    assert t.take(b("cmd:")).is_none() && t.take(b("noise")).is_none()
+    assert text(t.take(b("cmd:cmd:VU2AB>APRS:>hi"))) == "VU2AB>APRS:>hi"
+    let c = tnc_commands(b("ME>APZBLD,WIDE1-1:=x:y"))
+    assert c.len() == 5 && c[1] == "UNPROTO APZBLD VIA WIDE1-1\r" && c[3] == "=x:y\r"
+}
+
+test "igate from the air to the internet" {
+    let g = Gate.new()
+    assert text(g.from_air(b("VU2AB>APRS,WIDE1-1*:!x"), "VU3RAZ", true, 1)) == "VU2AB>APRS,WIDE1-1*,qAR,VU3RAZ:!x"
+    assert g.from_air(b("VU2AB>APRS,OTHER*:!x"), "VU3RAZ", true, 2).is_none()
+    assert g.from_air(b("VU2AB>APRS:!x"), "VU3RAZ", false, 31000000000) is .Some(_)
+    for s in ["A>B,TCPIP*:x", "A>B,NOGATE:x", "A>B,RFONLY:x", "A>B:?APRS?", "VU3RAZ>B:x", "A>B:}C>D,TCPIP,E*:x", "A>B:", "A>B:}", "A>B:}C", "junk", ""] {
+        assert g.from_air(b(s), "VU3RAZ", true, 1).is_none()
+    }
+    assert text(g.from_air(b("A>B:}C>D,W*:x"), "ME", true, 1)) == "C>D,W*,qAR,ME:x"
+    // Bytes that are not text pass unchanged.
+    let odd = b("A>B:")
+    odd.push(0xFFu8)
+    odd.push(0x1Cu8)
+    let .Some(o) = g.from_air(odd, "ME", true, 1) else { assert false; return }
+    assert o[o.len() - 2] == 0xFFu8 && o[o.len() - 1] == 0x1Cu8
+}
+
+test "igate from the internet to the air" {
+    let g = Gate.new()
+    let m = b("VU2NET>APRS,TCPIP*,qAC,T2::VU2AIR   :hi{1")
+    assert g.from_net(m, "VU3RAZ", "WIDE1-1", 5).is_none()
+    assert g.heard(b("VU2AIR>APRS,WIDE1-1:!x"), 5)
+    assert text(g.from_net(m, "VU3RAZ", "WIDE1-1", 6)) == "VU3RAZ>APZBLD,WIDE1-1:}VU2NET>APRS,TCPIP,VU3RAZ*::VU2AIR   :hi{1"
+    assert g.from_net(m, "VU3RAZ", "WIDE1-1", 7).is_none()
+    for s in ["VU2NET>APRS,TCPIP*:!x", "VU2NET>APRS,TCPXX*::VU2AIR   :a", "VU2NET>APRS,TCPIP*,qAX,T::VU2AIR   :b", "VU3RAZ>APRS::VU2AIR   :c", "VU2NET>APRS::VU3RAZ   :d"] {
+        assert g.from_net(b(s), "VU3RAZ", "", 8).is_none()
+    }
+    // Both on the air: they can hear each other.
+    assert g.heard(b("VU2NET>APRS:!x"), 9)
+    assert g.from_net(b("VU2NET>APRS::VU2AIR   :e"), "VU3RAZ", "", 10).is_none()
+    assert !g.heard(b("X>Y:}VU2ZZ>APRS,TCPIP,X*:!x"), 10) && !g.on_air("X", 11)
+    // An hour later nobody is known to be on the air.
+    assert g.from_net(m, "VU3RAZ", "", 3700000000000).is_none()
+    // Never more than six a minute.
+    let _ = g.heard(b("VU2AIR>APRS:!x"), 3700000000000)
+    let n = 0u64
+    for i in 0..20u64 { if g.from_net(b("Q>APRS::VU2AIR   :n${i}"), "VU3RAZ", "", 3700000000000 + i) is .Some(_) { n += 1 } }
+    assert n == 6
+}
+
+test "damaged frames do no harm" {
+    let .Some(f) = line_to_frame(b("VU2AB-3>APRS,VU2CD*,WIDE2-1:!2836.50N/07712.60E>one")) else { assert false; return }
+    let seed = 12345u64
+    for _ in 0..20000u64 {
+        let g: Vec<u8> = f.clone()
+        for _ in 0..3u64 {
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            g[(seed >> 8) % g.len()] = ((seed >> 3) & 255).to_u8()
+        }
+        g.truncate((seed >> 5) % (g.len() + 1))
+        if frame_to_line(g) is .Some(l) { let _ = line_to_frame(l); let _ = decode_bytes(l, 0) }
+        let _ = line_to_frame(g)
+        let _ = agw_take(g)
+    }
+}

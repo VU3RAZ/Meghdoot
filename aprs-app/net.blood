@@ -1,0 +1,279 @@
+namespace aprs_app
+
+// Network tasks. Each interface has one, which keeps its connection up until told to stop.
+
+pub struct Job { proto: Proto, serial: bool, host: str, port: str, chan: u8, extra: str, send: bool, call: str }
+
+pub enum Cmd {
+    Start { job: Job }
+    Stop
+    /// An APRS line; the task turns it into what its TNC expects.
+    Send { line: Vec<u8> }
+    Quit
+}
+
+pub enum Event {
+    /// `ready` means that packets may be sent.
+    Link { slot: u64, up: bool, ready: bool, text: str }
+    Line { slot: u64, line: Vec<u8> }
+    Place { fix: aprs_core.Fix }
+    Weather { text: str }
+}
+
+enum After { Stop, Quit, Lost { why: str }, Again { job: Job } }
+
+const MS: u64 = 1000000
+const RETRY_MS: u64 = 10000
+/// Servers send a comment every 20 seconds, so a minute of silence is a dead line.
+const SILENCE_NS: u64 = 60000000000
+
+struct Line { fd: std.os.Fd, serial: bool }
+
+fn say(out: std.sync.Channel<Event>, slot: u64, up: bool, ready: bool, text: str) {
+    let _ = out.send(Event.Link { slot: slot, up: up, ready: ready, text: text.clone() })
+}
+
+pub fn network(slot: u64, cmds: std.sync.Channel<Cmd>, out: std.sync.Channel<Event>) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Process, std.os.Libc } {
+    let want: Option<Job> = .None
+    let wait_ms = 0u64
+    loop {
+        let got = cmds.recv_timeout(100 * MS)
+        match got {
+            .Ok(c) => match c {
+                .Start { job } => { want = .Some(job.clone()); wait_ms = 0 }
+                .Stop => { want = .None; say(out, slot, false, false, "stopped") }
+                .Send { .. } => {}
+                .Quit => return
+            }
+            .Err(.Closed) => return
+            .Err(.Timeout) => { wait_ms = if wait_ms > 100 { wait_ms - 100 } else { 0 } }
+        }
+        if wait_ms > 0 { continue }
+        let .Some(job) = want.clone() else { continue }
+        let after = session(slot, job, cmds, out)
+        match move after {
+            .Quit => return
+            .Stop => { want = .None; say(out, slot, false, false, "stopped") }
+            .Again { job: next } => { want = .Some(next) }
+            .Lost { why } => {
+                say(out, slot, false, false, "${why}, trying again in 10 s")
+                wait_ms = RETRY_MS
+            }
+        }
+    }
+}
+
+fn dial(job: Job) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Dns } {
+    let port = std.num.parse_u64(job.port) ?? 0
+    if port == 0 || port > 65535 { return .None }
+    let hosts: Vec<str> = std.sys.Dns.resolve(job.host) ?? []
+    let addrs: Vec<std.sys.SocketAddr> = std.sys.SocketAddr.from_dns(hosts, port.to_u16()) ?? []
+    for a in addrs {
+        let r = try std.sys.Net.connect(a, .Some(std.os.Timespec { sec: 8, nsec: 0 }))
+        if move r is .Ok(fd) { return .Some(fd) }
+    }
+    .None
+}
+
+/// Opens a serial port: raw bytes, 8 bits, no handshake.
+fn open_serial(job: Job) -> Option<std.os.Fd> needs { std.sys.Process, std.os.Libc } {
+    let speed = std.num.parse_u64(job.port) ?? 0
+    if speed == 0 { return .None }
+    // Read and write, not our terminal, never wait, not passed on to other programs.
+    let r = try std.os.open_bytes(std.bytes.of_str(job.host), 0x80902i32, 0u32)
+    let .Ok(fd) = move r else { return .None }
+    let c = std.sys.command("stty")
+    c.args = ["-F", job.host.clone(), "${speed}", "raw", "-echo", "cs8", "-parenb", "-cstopb", "clocal", "-crtscts", "-ixon", "-ixoff"]
+    let o = try std.sys.Process.run_status(c)
+    let good = match move o { .Ok(k) => k.status == std.sys.Exit.Code { code: 0u8 }, .Err(_) => false }
+    if !good { std.os.close_quiet(move fd); return .None }
+    .Some(fd)
+}
+
+fn Line.put(l: Line, bytes: [u8]) -> bool needs { std.sys.Net, std.os.Libc } {
+    if l.serial {
+        let r = try std.os.write_all(l.fd, bytes)
+        return r.is_ok()
+    }
+    let r = try std.sys.Net.send(l.fd, bytes)
+    r.is_ok()
+}
+
+/// Adds what has arrived to `buf`. False when the other end is gone.
+fn Line.fetch(l: Line, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Net, std.os.Libc } {
+    if l.serial {
+        let part = std.buf.filled<u8>(4096, 0u8)
+        let r = {
+            let into: [u8] = std.buf.slice_mut<u8>(mut part, 0, 4096)
+            try l.fd.read(mut into)
+        }
+        return match move r {
+            .Ok(n) => {
+                let view: [u8] = std.buf.slice<u8>(part, 0, n)
+                buf.push_bytes(view)
+                n > 0
+            }
+            // Nothing waiting.
+            .Err(e) => e.code == 11i32
+        }
+    }
+    while buf.len() < 65536 {
+        let r = try std.sys.Net.readable(l.fd)
+        let .Ok(n) = r else { return false }
+        if n == 0 { return true }
+        let got = std.sys.Net.recv_upto(l.fd, mut buf, 65536) ?? 0
+        if got == 0 { return false }
+    }
+    true
+}
+
+fn session(slot: u64, job: Job, cmds: std.sync.Channel<Cmd>, out: std.sync.Channel<Event>) -> After needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Process, std.os.Libc } {
+    say(out, slot, false, false, if job.serial { "opening ${job.host}" } else { "connecting to ${job.host}" })
+    let opened = if job.serial { open_serial(job) } else { dial(job) }
+    let .Some(fd) = move opened else { return .Lost { why: if job.serial { "cannot open ${job.host}" } else { "cannot reach ${job.host} port ${job.port}" } } }
+    let link = Line { fd: move fd, serial: job.serial }
+    let after = talk(slot, job, link, cmds, out)
+    let Line { fd: old, .. } = move link
+    if job.serial { std.os.close_quiet(move old) } else { std.sys.Net.close_quiet(move old) }
+    after
+}
+
+fn talk(slot: u64, job: Job, link: Line, cmds: std.sync.Channel<Cmd>, out: std.sync.Channel<Event>) -> After needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    // Commands for a text-mode TNC, typed one at a time with pauses.
+    let typed: Vec<str> = []
+    let hello = match job.proto {
+        .Internet => link.put(std.bytes.of_str("${aprs_core.aprsis_login_line(job.call, job.send, job.extra)}\r\n"))
+        .Agwpe => link.put(aprs_core.agw_raw_on())
+        .Gps => job.serial || link.put(std.bytes.of_str("?WATCH={\"enable\":true,\"nmea\":true}\n"))
+        .Text => { typed = ["\u{3}", "\r", "ECHO OFF\r", "MONITOR ON\r", "MYCALL ${job.call}\r"]; true }
+        .Kiss | .Weather => true
+    }
+    if !hello { return .Lost { why: "connection lost" } }
+    let mode = if job.send { "sending allowed" } else { "receive only" }
+    match job.proto {
+        .Internet => say(out, slot, true, false, "waiting for the server")
+        .Gps | .Weather => say(out, slot, true, false, "waiting for data")
+        _ => say(out, slot, true, job.send, "up, ${mode}")
+    }
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    let kiss = aprs_core.Kiss.new()
+    let tnc = aprs_core.TncText.new()
+    let last = std.sys.Clock.now()
+    let typed_at = 0u64
+    loop {
+        // The command queue doubles as the 50 ms pause between looks at the line.
+        let got = cmds.recv_timeout(50 * MS)
+        match got {
+            .Ok(c) => match c {
+                .Start { job: next } => return .Again { job: next.clone() }
+                .Stop => return .Stop
+                .Quit => return .Quit
+                .Send { line } => {
+                    if job.send && !send_line(job, link, line, mut typed) { return .Lost { why: "connection lost" } }
+                }
+            }
+            .Err(.Closed) => return .Quit
+            .Err(.Timeout) => {}
+        }
+        let now = std.sys.Clock.now()
+        if !typed.is_empty() && now > typed_at + 200 * MS {
+            if !link.put(std.bytes.of_str(typed[0])) { return .Lost { why: "connection lost" } }
+            typed.drop_front(1)
+            typed_at = now
+        }
+        let had = buf.len()
+        let alive = link.fetch(mut buf)
+        if buf.len() > had { last = now }
+        match job.proto {
+            .Kiss => {
+                for i in 0..buf.len() {
+                    if kiss.take(buf.byte(i)) is .Some(f) { frame(slot, f, out) }
+                }
+                buf.clear()
+            }
+            .Agwpe => loop {
+                match aprs_core.agw_take(buf.view_of()) {
+                    .More => break
+                    .Skip { used } => buf.consume(used)
+                    .Frame { used, frame: f } => { frame(slot, f, out); buf.consume(used) }
+                    .Broken => return .Lost { why: "this is not an AGWPE port" }
+                }
+            }
+            _ => lines(slot, job, mut buf, mut tnc, out)
+        }
+        if !alive { return .Lost { why: "connection lost" } }
+        if job.proto == .Internet && now - last > SILENCE_NS { return .Lost { why: "no answer from the server" } }
+    }
+}
+
+fn send_line(job: Job, link: Line, line: [u8], mut typed: Vec<str>) -> bool needs { std.sys.Net, std.os.Libc } {
+    match job.proto {
+        .Internet => {
+            let all: Vec<u8> = []
+            for c in line { all.push(c) }
+            all.push(13u8)
+            all.push(10u8)
+            link.put(all)
+        }
+        .Kiss | .Agwpe => {
+            let .Some(f) = aprs_core.line_to_frame(line) else { return true }
+            link.put(if job.proto == .Kiss { aprs_core.kiss_wrap(job.chan, f) } else { aprs_core.agw_send(job.chan, f) })
+        }
+        .Text => {
+            for t in aprs_core.tnc_commands(line) { typed.push(t.clone()) }
+            true
+        }
+        .Gps | .Weather => true
+    }
+}
+
+fn frame(slot: u64, f: [u8], out: std.sync.Channel<Event>) {
+    if aprs_core.frame_to_line(f) is .Some(l) { let _ = out.send(Event.Line { slot: slot, line: l }) }
+}
+
+/// Handles the complete lines in `buf` for the interfaces that speak text.
+fn lines(slot: u64, job: Job, mut buf: std.bytes.Bytes, mut tnc: aprs_core.TncText, out: std.sync.Channel<Event>) {
+    let from = 0u64
+    for i in 0..buf.len() {
+        let c = buf.byte(i)
+        // Serial devices may end a line with CR alone.
+        if c != 10u8 && !(c == 13u8 && job.proto != .Internet) { continue }
+        let end = if i > from && buf.byte(i - 1) == 13u8 { i - 1 } else { i }
+        if end > from { one_line(slot, job, buf.view_range(from, end), mut tnc, out) }
+        from = i + 1
+    }
+    buf.consume(from)
+    if buf.len() > 4096 { buf.clear() }
+}
+
+fn one_line(slot: u64, job: Job, l: [u8], mut tnc: aprs_core.TncText, out: std.sync.Channel<Event>) {
+    match job.proto {
+        .Internet => {
+            if l[0] != 35u8 {
+                let own: Vec<u8> = []
+                for c in l { own.push(c) }
+                let _ = out.send(Event.Line { slot: slot, line: own })
+                return
+            }
+            let text = std.text.from_utf8_lossy(l)
+            if text.contains("logresp") {
+                let ready = job.send && !text.contains("unverified")
+                say(out, slot, true, ready, "${job.call}, ${if ready { "may send" } else { "receive only" }}")
+            } else if text.contains("not allowed") || text.contains("full") {
+                say(out, slot, true, false, text.trim())
+            }
+        }
+        .Text => if tnc.take(l) is .Some(p) { let _ = out.send(Event.Line { slot: slot, line: p }) }
+        .Gps => if std.text.from_utf8_lossy(l).contains("\"devices\":[]") {
+            say(out, slot, true, false, "connected, but gpsd there has no GPS")
+        } else if aprs_core.nmea(l) is .Some(fix) {
+            say(out, slot, true, false, if fix.ok { "position known" } else { "no satellites yet" })
+            let _ = out.send(Event.Place { fix: fix })
+        }
+        .Weather => if aprs_core.weather_text(l) is .Some(w) {
+            say(out, slot, true, false, w)
+            let _ = out.send(Event.Weather { text: w })
+        }
+        _ => {}
+    }
+}

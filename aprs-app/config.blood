@@ -1,0 +1,195 @@
+namespace aprs_app
+
+// Settings, kept as "name=value" lines in ~/.config/meghdoot.conf
+
+@derive(Copy, Eq)
+pub enum Proto { Internet, Kiss, Agwpe, Text, Gps, Weather }
+
+pub fn Proto.title(p: Proto) -> str {
+    match p { .Internet => "APRS-IS (internet)", .Kiss => "KISS TNC", .Agwpe => "AGWPE", .Text => "Text-mode TNC", .Gps => "GPS", .Weather => "Weather station" }
+}
+fn Proto.word(p: Proto) -> str {
+    match p { .Internet => "internet", .Kiss => "kiss", .Agwpe => "agwpe", .Text => "text", .Gps => "gps", .Weather => "weather" }
+}
+fn proto_of(w: str) -> Option<Proto> {
+    for p in [Proto.Internet, Proto.Kiss, Proto.Agwpe, Proto.Text, Proto.Gps, Proto.Weather] { if p.word() == w { return .Some(p) } }
+    .None
+}
+/// Whether packets go to and come from the air.
+pub fn Proto.radio(p: Proto) -> bool { p == .Kiss || p == .Agwpe || p == .Text }
+
+/// How many interfaces there can be.
+pub const SLOTS: u64 = 8
+
+pub struct Iface {
+    /// Which network task serves it; fixed while the program runs.
+    slot: u64
+    proto: Proto
+    /// A host name, or the path of a serial port.
+    host: str
+    /// TCP port, or the speed of a serial port.
+    port: str
+    /// Channel of a TNC with more than one radio.
+    chan: str
+    /// The filter for the internet, the digipeater path for a radio.
+    extra: str
+    /// Off means that nothing is ever transmitted here.
+    send: bool
+    /// Started by the Connect button.
+    on: bool
+}
+
+pub fn Iface.serial(f: Iface) -> bool { f.host.trim().starts_with("/") }
+
+pub fn Iface.new(slot: u64, p: Proto) -> Iface {
+    let (host, port, extra) = match p {
+        .Internet => ("rotate.aprs2.net", "14580", "r/21.0/78.0/2200")
+        .Kiss => ("localhost", "8001", "WIDE1-1,WIDE2-1")
+        .Agwpe => ("localhost", "8000", "WIDE1-1,WIDE2-1")
+        .Text => ("", "9600", "WIDE1-1,WIDE2-1")
+        .Gps => ("localhost", "2947", "")
+        .Weather => ("", "2400", "")
+    }
+    Iface { slot: slot, proto: p, host: host, port: port, chan: "0", extra: extra, send: false, on: true }
+}
+
+pub struct Settings {
+    call: str
+    lat: str
+    lon: str
+    symbol: str
+    comment: str
+    /// About the station, as typed.
+    operator: str
+    town: str
+    radio: str
+    antenna: str
+    watts: str
+    height: str
+    gain: str
+    beam: str
+    /// Send the lines above along with our position.
+    tell: bool
+    /// iGate: from the air to the internet, and messages the other way.
+    gate_net: bool
+    gate_air: bool
+    /// Street map from the internet when zoomed in.
+    streets: bool
+    ifaces: Vec<Iface>
+}
+
+pub fn Settings.default() -> Settings {
+    Settings { call: "", lat: "", lon: "", symbol: "/-", comment: "Meghdoot",
+        operator: "", town: "", radio: "", antenna: "", watts: "", height: "", gain: "", beam: "", tell: false, gate_net: false, gate_air: false, streets: true, ifaces: [Iface.new(0, .Internet)] }
+}
+
+pub fn Settings.parse(text: str) -> Settings {
+    let s = Settings.default()
+    let list: Vec<Iface> = []
+    for line in text.lines() {
+        let eq = std.bytes.find_byte(line, 0, line.len(), 61u8)
+        if eq >= line.len() { continue }
+        let v = line[eq + 1..].clone()
+        let k = line[0..eq].clone()
+        if k == "call" { s.call = v } else if k == "lat" { s.lat = v } else if k == "lon" { s.lon = v }
+        else if k == "symbol" { s.symbol = v } else if k == "comment" { s.comment = v }
+        else if k == "gate_net" { s.gate_net = v == "yes" } else if k == "gate_air" { s.gate_air = v == "yes" }
+        else if k == "operator" { s.operator = v }
+        else if k == "town" { s.town = v }
+        else if k == "radio" { s.radio = v }
+        else if k == "antenna" { s.antenna = v }
+        else if k == "watts" { s.watts = v }
+        else if k == "height" { s.height = v }
+        else if k == "gain" { s.gain = v }
+        else if k == "beam" { s.beam = v }
+        else if k == "tell" { s.tell = v == "yes" }
+        else if k == "streets" { s.streets = v == "yes" }
+        // The first version knew one internet connection only.
+        else if k == "host" { s.ifaces[0].host = v } else if k == "port" { s.ifaces[0].port = v }
+        else if k == "filter" { s.ifaces[0].extra = v } else if k == "send" { s.ifaces[0].send = v == "yes" }
+        else if k == "iface" && list.len() < SLOTS {
+            let part: Vec<str> = []
+            for x in v.split("|") { part.push(x.clone()) }
+            if part.len() != 7 { continue }
+            let .Some(p) = proto_of(part[0]) else { continue }
+            list.push(Iface {
+                slot: list.len(), proto: p, host: part[1].clone(), port: part[2].clone(), chan: part[3].clone(),
+                send: part[4] == "yes", on: part[5] == "yes", extra: part[6].clone(),
+            })
+        }
+    }
+    if !list.is_empty() { s.ifaces = list }
+    s
+}
+
+fn yes(v: bool) -> str { if v { "yes" } else { "no" } }
+fn plain(v: str) -> str { v.trim().replace("|", "") }
+
+pub fn Settings.to_text(s: Settings) -> str {
+    let out = "call=${s.call}\nlat=${s.lat}\nlon=${s.lon}\nsymbol=${s.symbol}\ncomment=${s.comment}\noperator=${s.operator}\ntown=${s.town}\nradio=${s.radio}\nantenna=${s.antenna}\nwatts=${s.watts}\nheight=${s.height}\ngain=${s.gain}\nbeam=${s.beam}\ntell=${yes(s.tell)}\ngate_net=${yes(s.gate_net)}\ngate_air=${yes(s.gate_air)}\nstreets=${yes(s.streets)}\n"
+    for f in s.ifaces {
+        out.push("iface=${f.proto.word()}|${plain(f.host)}|${plain(f.port)}|${plain(f.chan)}|${yes(f.send)}|${yes(f.on)}|${plain(f.extra)}\n")
+    }
+    out
+}
+
+/// A number as typed, with a unit after it allowed ("100 W"). None when there is none.
+fn number(text: str) -> Option<f64> {
+    let t = text.trim()
+    let end = 0u64
+    while end < t.len() && (t.byte(end) >= 48u8 && t.byte(end) <= 57u8 || t.byte(end) == 46u8 || end == 0 && t.byte(0) == 45u8) { end += 1 }
+    if end == 0 { return .None }
+    let v = std.num.parse_f64(t[0..end]) ?? -99999.0
+    if v == -99999.0 { .None } else { .Some(v) }
+}
+
+/// Power, height and gain as sent in front of the position comment; empty when not known.
+pub fn Settings.phg(s: Settings) -> str {
+    let (.Some(w), .Some(h)) = (number(s.watts), number(s.height)) else { return "" }
+    aprs_core.phg_code(w, h, number(s.gain) ?? 0.0, number(s.beam)) ?? ""
+}
+
+/// The status packet about our equipment; empty when nothing is filled in.
+pub fn Settings.about(s: Settings) -> str {
+    aprs_core.status_info([s.operator.clone(), s.town.clone(), s.radio.clone(), s.antenna.clone()])
+}
+
+/// The position comment without weather: at most 43 characters with the PHG.
+pub fn Settings.remark(s: Settings) -> str {
+    let phg = if s.tell { s.phg() } else { "" }
+    "${phg}${aprs_core.tidy(s.comment, 43 - phg.len())}"
+}
+
+/// Our position, when both numbers are filled in and sensible.
+pub fn Settings.home(s: Settings) -> Option<(f64, f64)> {
+    if s.lat.is_empty() || s.lon.is_empty() { return .None }
+    let lat = std.num.parse_f64(s.lat) ?? 999.0
+    let lon = std.num.parse_f64(s.lon) ?? 999.0
+    if lat.abs() > 90.0 || lon.abs() > 180.0 { return .None }
+    .Some((lat, lon))
+}
+
+test "settings survive saving" {
+    let s = Settings { call: "VU3RAZ", lat: "30.5", lon: "76.1", comment: "a=b", gate_net: true, ..Settings.default() }
+    s.ifaces.push(Iface { host: "/dev/ttyUSB9", send: true, on: false, ..Iface.new(1, .Kiss) })
+    let t = Settings.parse(s.to_text())
+    assert t.call == "VU3RAZ" && t.comment == "a=b" && t.home() is .Some(_) && t.gate_net && !t.gate_air
+    assert t.ifaces.len() == 2 && t.ifaces[1].proto == .Kiss && t.ifaces[1].serial() && t.ifaces[1].send && !t.ifaces[1].on
+    assert !t.ifaces[0].send && t.ifaces[1].extra == "WIDE1-1,WIDE2-1"
+    assert Settings.default().home() is .None
+}
+
+test "station details" {
+    let s = Settings { radio: "IC-7300", antenna: "Dipole", watts: "100 W", height: "10m", gain: "2.15", tell: true, comment: "hi", ..Settings.default() }
+    let t = Settings.parse(s.to_text())
+    assert t.tell && t.remark() == "PHG9220hi" && t.about() == ">IC-7300, Dipole"
+    t.tell = false
+    assert t.remark() == "hi"
+    for x in ["", "-", ".", "abc", "1.2.3"] { t.watts = x.clone(); let _ = t.phg() }
+    assert number("-") is .None && number("5W") is .Some(_)
+}
+
+test "settings of the first version still work" {
+    let t = Settings.parse("call=X1Y\nhost=h\nport=1\nfilter=m/5\nsend=yes\n")
+    assert t.ifaces.len() == 1 && t.ifaces[0].host == "h" && t.ifaces[0].extra == "m/5" && t.ifaces[0].send
+}

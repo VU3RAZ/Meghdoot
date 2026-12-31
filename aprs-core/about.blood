@@ -1,0 +1,95 @@
+namespace aprs_core
+
+// What a station tells about itself: power, height and gain in the standard PHG form, a status
+// text with the equipment, and the Maidenhead locator.
+
+/// "PHGphgd" for a fixed station. None unless power and height make sense.
+/// `beam` is the direction the antenna points in degrees; None means all round.
+pub fn phg_code(watts: f64, height_m: f64, gain_db: f64, beam: Option<f64>) -> Option<str> {
+    if !(watts > 0.0 && watts <= 10000.0 && height_m >= 0.0 && height_m <= 9000.0) { return .None }
+    let p = std.f64.clamp(std.f64.sqrt(watts).round(), 0.0, 9.0).to_u64()
+    // Height is 10 feet doubled h times.
+    let feet = height_m / 0.3048
+    let h = 0u64
+    while h < 9 && feet > 10.0 * std.f64.exp2(h.to_f64() + 0.5) { h += 1 }
+    let g = if gain_db > 0.0 { std.f64.clamp(gain_db.round(), 0.0, 9.0).to_u64() } else { 0 }
+    let d = 0u64
+    if beam is .Some(b) {
+        if b >= 0.0 && b <= 360.0 {
+            d = (b / 45.0).round().to_u64()
+            // 0 means all round, so north is 360 degrees.
+            if d == 0 { d = 8 }
+        }
+    }
+    .Some("PHG${p}${h}${g}${d}")
+}
+
+/// The PHG at the start of a comment in plain words; empty when there is none.
+pub fn phg_words(comment: str) -> str {
+    let c = std.bytes.of_str(comment)
+    if cut(c, 0, 3) != "PHG" { return "" }
+    for i in 3..7u64 { if !is_digit(at(c, i)) { return "" } }
+    let p = (c[3] - 48u8).to_u64()
+    let m = (10.0 * std.f64.exp2((c[4] - 48u8).to_f64()) * 0.3048).round().to_u64()
+    let d = (c[6] - 48u8).to_u64()
+    "${p * p} W, antenna ${m} m high, ${c[5] - 48u8} dB gain, ${if d == 0 || d > 8 { "all round" } else { "towards ${d * 45}°" }}"
+}
+
+/// Six-character Maidenhead locator.
+pub fn locator(lat: f64, lon: f64) -> str {
+    let x = std.f64.clamp(lon + 180.0, 0.0, 359.9999)
+    let y = std.f64.clamp(lat + 90.0, 0.0, 179.9999)
+    let a = (x / 20.0).to_u64()
+    let b1 = (y / 10.0).to_u64()
+    let c = ((x - a.to_f64() * 20.0) / 2.0).to_u64()
+    let d = (y - b1.to_f64() * 10.0).to_u64()
+    let e = ((x - a.to_f64() * 20.0 - c.to_f64() * 2.0) * 12.0).to_u64()
+    let f = ((y - b1.to_f64() * 10.0 - d.to_f64()) * 24.0).to_u64()
+    let out: Vec<u8> = [65u8 + a.to_u8(), 65u8 + b1.to_u8(), 48u8 + c.to_u8(), 48u8 + d.to_u8(), 97u8 + e.to_u8(), 97u8 + f.to_u8()]
+    std.text.from_utf8_lossy(out)
+}
+
+/// Text fit for a packet: plain characters without the ones APRS reserves, at most `max` long.
+pub fn tidy(text: str, max: u64) -> str {
+    let out: Vec<u8> = []
+    for c in std.bytes.of_str(text.trim()) {
+        if out.len() < max && c >= 32u8 && c < 126u8 && c != 124u8 { out.push(c) }
+    }
+    std.text.from_utf8_lossy(out).trim()
+}
+
+/// The parts that are filled in, joined with commas, as a status packet. Empty when none are.
+pub fn status_info(parts: Vec<str>) -> str {
+    let all = ""
+    for p in parts {
+        let t = tidy(p, 62)
+        if t.is_empty() { continue }
+        if !all.is_empty() { all.push(", ") }
+        all.push(t)
+    }
+    if all.is_empty() { "" } else { ">${tidy(all, 62)}" }
+}
+
+test "power, height and gain" {
+    // Example of the APRS specification: 25 W, 20 feet, 3 dB, east.
+    assert (phg_code(25.0, 6.1, 3.0, .Some(90.0)) ?? "") == "PHG5132"
+    assert (phg_code(100.0, 10.0, 2.15, .None) ?? "") == "PHG9220"
+    assert (phg_code(5.0, 0.0, -3.0, .Some(0.0)) ?? "") == "PHG2008"
+    assert phg_code(0.0, 10.0, 0.0, .None).is_none() && phg_code(-5.0, 10.0, 0.0, .None).is_none()
+    assert phg_words("PHG5132 hello") == "25 W, antenna 6 m high, 3 dB gain, towards 90°"
+    assert phg_words("PHG9220") == "81 W, antenna 12 m high, 2 dB gain, all round"
+    assert phg_words("PHG51").is_empty() && phg_words("hello").is_empty() && phg_words("").is_empty()
+}
+
+test "locators of known places" {
+    assert locator(48.1467, 11.6083) == "JN58td"
+    assert locator(-34.91, -56.2117) == "GF15vc"
+    assert locator(90.0, 180.0).len() == 6 && locator(-90.0, -180.0) == "AA00aa"
+}
+
+test "status text" {
+    assert status_info(["Asha", "", " IC-7300 ", "dipole|~"]) == ">Asha, IC-7300, dipole"
+    assert status_info(["", " "]) == ""
+    assert status_info(["a long name of a radio that goes on and on", "and an antenna that does the same thing"]).len() <= 63
+    assert tidy("पुणे ok", 20) == "ok"
+}

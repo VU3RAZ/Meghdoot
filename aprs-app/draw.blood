@@ -1,0 +1,501 @@
+namespace aprs_app
+
+// The window. Warm "cartographic dusk" colours.
+
+fn rgb(r: u8, g: u8, b: u8) -> ui.Color { ui.Color.srgb(r, g, b, 1.0) }
+fn c_bg() -> ui.Color { rgb(23u8, 21u8, 19u8) }
+fn c_panel() -> ui.Color { rgb(32u8, 29u8, 26u8) }
+fn c_raised() -> ui.Color { rgb(42u8, 38u8, 33u8) }
+fn c_line() -> ui.Color { rgb(58u8, 52u8, 46u8) }
+fn c_ink() -> ui.Color { rgb(235u8, 228u8, 216u8) }
+fn c_muted() -> ui.Color { rgb(166u8, 156u8, 141u8) }
+fn c_faint() -> ui.Color { rgb(122u8, 113u8, 102u8) }
+fn c_accent() -> ui.Color { rgb(222u8, 160u8, 88u8) }
+fn c_accent_dim() -> ui.Color { rgb(104u8, 76u8, 44u8) }
+fn c_teal() -> ui.Color { rgb(122u8, 178u8, 164u8) }
+fn c_red() -> ui.Color { rgb(217u8, 108u8, 88u8) }
+fn c_map() -> ui.Color { rgb(21u8, 25u8, 27u8) }
+
+fn font(scale: f32) -> ui.Font { ui.Font { scale: scale } }
+
+fn say_text(mut v: ui.View<Msg>, key: str, text: str, color: ui.Color, scale: f32) {
+    v.text(key, text, v.style(ui.Style { color: .Some(color), font: font(scale) }))
+}
+
+fn button(mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(if on { c_accent_dim() } else { c_raised() }), hover_bg: .Some(c_line()),
+        border: .Some(if on { c_accent() } else { c_line() }), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(10.0, 5.0),
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, style: st }) { mut v =>
+        v.on_click(move msg)
+        say_text(mut v, "t", label, if on { c_ink() } else { c_muted() }, 0.9)
+    }
+}
+
+fn input(mut v: ui.View<Msg>, key: str, label: str, value: str, field: Field) {
+    let st = v.style(ui.Style {
+        bg: .Some(c_bg()), border: .Some(c_line()), border_w: 1.0, radius: 6.0, color: .Some(if value.is_empty() { c_faint() } else { c_ink() }),
+        pad: ui.Insets.xy(8.0, 4.0), font: font(0.95),
+    })
+    v.field(key, label, value, ui.FieldSpec { h: .Fixed { pt: 30.0 }, style: st }) { move t => Msg.Edit { field: field, text: t } }
+}
+
+pub fn ago(now: u64, then: u64) -> str {
+    let s = if now > then { (now - then) / 1000000000 } else { 0 }
+    if s < 60 { "${s} s" } else if s < 3600 { "${s / 60} min" } else { "${s / 3600} h" }
+}
+
+pub fn draw(a: App, mut v: ui.View<Msg>) {
+    let w = v.width()
+    let h = v.height()
+    let root = v.style(ui.Style { bg: .Some(c_bg()) })
+    v.col("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
+        v.key(.Char { ch: 'q' }, ui.Mods { ctrl: true }, .Quit)
+        header(a, mut v)
+        v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            side(a, mut v)
+            map_view(a, mut v, w - SIDE, h - HEAD)
+        }
+    }
+}
+
+fn header(a: App, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(c_panel()) })
+    v.row("head", ui.Box { w: .Fill, h: .Fixed { pt: HEAD }, gap: 14.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: st }) { mut v =>
+        say_text(mut v, "title", "Meghdoot", c_accent(), 1.35)
+        let (up, text) = a.summary()
+        say_text(mut v, "dot", if up { "●" } else { "○" }, if up { c_teal() } else { c_faint() }, 1.0)
+        say_text(mut v, "link", text, if up { c_teal() } else { c_muted() }, 0.95)
+        say_text(mut v, "note", a.note, c_accent(), 0.95)
+        v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+        say_text(mut v, "count", "${a.db.lines} packets   ${a.db.stations.len()} stations", c_muted(), 0.9)
+        say_text(mut v, "clock", "${a.clock} UTC", c_ink(), 0.95)
+        button(mut v, "beacon", "Send my position", false, .Beacon)
+        if a.running() { button(mut v, "off", "Disconnect", false, .Disconnect) } else { button(mut v, "on", "Connect", true, .Connect) }
+        button(mut v, "quit", "Quit", false, .Quit)
+    }
+}
+
+fn side(a: App, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(c_panel()) })
+    v.col("side", ui.Box { w: .Fixed { pt: SIDE }, h: .Fill, gap: 10.0, pad: ui.Insets.all(12.0), style: st }) { mut v =>
+        v.row("tabs", ui.Box { gap: 6.0 }) { mut v =>
+            button(mut v, "t1", "Stations", a.tab == .Stations, .Show { tab: .Stations })
+            button(mut v, "t2", "Messages", a.tab == .Messages, .Show { tab: .Messages })
+            button(mut v, "t3", "Raw", a.tab == .Raw, .Show { tab: .Raw })
+            button(mut v, "t5", "Ports", a.tab == .Ports, .Show { tab: .Ports })
+            button(mut v, "t4", "Setup", a.tab == .Setup, .Show { tab: .Setup })
+        }
+        match a.tab {
+            .Stations => stations(a, mut v)
+            .Messages => messages(a, mut v)
+            .Raw => raw(a, mut v)
+            .Ports => ports(a, mut v)
+            .Setup => setup(a, mut v)
+        }
+    }
+}
+
+fn icon(a: App, mut v: ui.View<Msg>, table: u8, symbol: u8) {
+    let id = a.icons.find(table, symbol)
+    if id.is_none() { v.spacer("icon", .Fixed { pt: 20.0 }, .Fixed { pt: 20.0 }) } else { v.image("icon", ui.Size { w: 20.0, h: 20.0 }, id) }
+}
+
+fn stations(a: App, mut v: ui.View<Msg>) {
+    input(mut v, "search", "Find a callsign", a.search, .Search)
+    if a.station(a.picked) is .Some(i) { details(a, a.db.stations[i], mut v) }
+    say_text(mut v, "n", if a.shown > MAX_ROWS { "${a.shown} heard, last ${MAX_ROWS} shown" } else { "${a.shown} heard" }, c_faint(), 0.85)
+    let plain = v.style(ui.Style { hover_bg: .Some(c_raised()), radius: 6.0, pad: ui.Insets.xy(6.0, 4.0) })
+    let chosen = v.style(ui.Style { bg: .Some(c_accent_dim()), radius: 6.0, pad: ui.Insets.xy(6.0, 4.0) })
+    v.scroll("list", ui.Box { w: .Fill, h: .Fill, gap: 1.0 }) { mut v =>
+        for i in a.order {
+            let s = a.db.stations[i]
+            v.row(s.name, ui.Box { gap: 8.0, align: .Center, style: if s.name == a.picked { chosen } else { plain } }) { mut v =>
+                v.on_click(.Pick { name: s.name.clone() })
+                icon(a, mut v, s.table, s.symbol)
+                say_text(mut v, "name", s.name, if s.has_pos { c_ink() } else { c_muted() }, 0.95)
+                v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+                say_text(mut v, "ago", ago(a.now, s.heard), c_faint(), 0.85)
+            }
+        }
+    }
+}
+
+fn detail(mut v: ui.View<Msg>, key: str, text: str, color: ui.Color) {
+    if !text.is_empty() { say_text(mut v, key, text, color, 0.88) }
+}
+
+fn details(a: App, s: aprs_core.Station, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(c_raised()), radius: 8.0, border: .Some(c_line()), border_w: 1.0 })
+    v.col("details", ui.Box { gap: 4.0, pad: ui.Insets.all(10.0), style: st }) { mut v =>
+        v.row("top", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            icon(a, mut v, s.table, s.symbol)
+            say_text(mut v, "name", s.name, c_accent(), 1.1)
+            say_text(mut v, "ago", "${ago(a.now, s.heard)} ago, heard ${s.packets} times", c_faint(), 0.85)
+        }
+        if s.object { detail(mut v, "from", "Sent by ${s.from}", c_muted()) }
+        if s.has_pos {
+            detail(mut v, "pos", "${degrees(s.lat)}, ${degrees(s.lon)}", c_ink())
+            if a.home() is .Some((lat, lon)) {
+                let (km, brg) = aprs_core.distance(lat, lon, s.lat, s.lon)
+                detail(mut v, "far", "${aprs_core.one(km)} km at ${brg.round().to_u64()}° from me", c_ink())
+            }
+            let move_text = ""
+            if s.speed >= 0.0 { move_text.push("${aprs_core.one(s.speed)} km/h  ") }
+            if s.course > 0 { move_text.push("course ${s.course}°  ") }
+            if s.has_alt { move_text.push("altitude ${s.alt_m.round().to_i64()} m") }
+            detail(mut v, "move", move_text, c_ink())
+        }
+        detail(mut v, "wx", s.weather, c_teal())
+        detail(mut v, "text", s.text, c_ink())
+        detail(mut v, "phg", aprs_core.phg_words(s.text), c_ink())
+        detail(mut v, "status", s.status, c_muted())
+        detail(mut v, "path", s.path, c_faint())
+        if a.gate.on_air(s.name, a.now) { detail(mut v, "air", "Heard by radio within the hour", c_teal()) }
+        v.row("acts", ui.Box { gap: 6.0 }) { mut v =>
+            button(mut v, "centre", "Centre", false, .Center)
+            button(mut v, "follow", "Follow", a.follow, .Follow)
+            button(mut v, "write", "Message", false, .Reply { to: s.name.clone() })
+        }
+    }
+}
+
+fn messages(a: App, mut v: ui.View<Msg>) {
+    let me = a.call()
+    button(mut v, "mine", "Only mine and bulletins", a.mine, .ToggleMine)
+    let st = v.style(ui.Style { bg: .Some(c_raised()), radius: 6.0 })
+    v.scroll("chats", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+        let n = a.db.chats.len()
+        for k in 0..n {
+            let i = n - 1 - k
+            let c = a.db.chats[i]
+            let for_me = c.outgoing || std.text.eq_ignore_ascii_case(c.to, me)
+            if a.mine && !for_me && !c.to.starts_with("BLN") { continue }
+            v.col_ix(i, ui.Box { gap: 2.0, pad: ui.Insets.all(8.0), style: st }) { mut v =>
+                v.on_click(.Reply { to: if c.outgoing { c.to.clone() } else { c.from.clone() } })
+                let state = if !c.outgoing { "" } else if c.acked { "  delivered" } else if c.failed { "  no answer" } else { "  sent, waiting for an answer" }
+                say_text(mut v, "who", "${c.clock}  ${c.from} to ${c.to}${state}", if for_me { c_accent() } else { c_muted() }, 0.85)
+                say_text(mut v, "text", c.text, c_ink(), 0.95)
+            }
+        }
+    }
+    input(mut v, "to", "To callsign", a.to, .To)
+    input(mut v, "text", "Message, up to 67 characters", a.text, .Text)
+    v.key(.Enter, ui.Mods {}, .SendText)
+    button(mut v, "send", "Send message", true, .SendText)
+}
+
+fn raw(a: App, mut v: ui.View<Msg>) {
+    v.scroll("raw", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
+        let n = a.db.raw.len()
+        for k in 0..(if n < 100 { n } else { 100 }) {
+            v.col_ix(k, ui.Box {}) { mut v => say_text(mut v, "l", a.db.raw[n - 1 - k], c_muted(), 0.8) }
+        }
+    }
+}
+
+fn labelled(mut v: ui.View<Msg>, key: str, label: str, value: str, field: Field) {
+    v.col(key, ui.Box { gap: 2.0 }) { mut v =>
+        say_text(mut v, "l", label, c_muted(), 0.85)
+        input(mut v, "f", "not filled in", value, field)
+    }
+}
+
+fn small(mut v: ui.View<Msg>, key: str, text: str, color: ui.Color) {
+    v.text(key, text, v.style(ui.Style { color: .Some(color), font: font(0.85) }))
+}
+
+fn ports(a: App, mut v: ui.View<Msg>) {
+    let card = v.style(ui.Style { bg: .Some(c_raised()), radius: 8.0, border: .Some(c_line()), border_w: 1.0 })
+    v.scroll("ports", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+        for f in a.set.ifaces {
+            let s = a.states[f.slot]
+            v.col_ix(f.slot, ui.Box { gap: 6.0, pad: ui.Insets.all(10.0), style: card }) { mut v =>
+                v.row("top", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    say_text(mut v, "dot", if s.up { "●" } else { "○" }, if s.up { c_teal() } else if s.wanted { c_red() } else { c_faint() }, 0.9)
+                    say_text(mut v, "name", f.proto.title(), c_ink(), 0.95)
+                    v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+                    if s.packets > 0 { say_text(mut v, "n", "${s.packets} packets", c_faint(), 0.8) }
+                }
+                small(mut v, "where", if f.host.is_empty() { "no address yet" } else { "${f.host}, ${if f.serial() { "speed" } else { "port" }} ${f.port}" }, c_muted())
+                small(mut v, "state", s.text, if s.up { c_teal() } else { c_faint() })
+                v.row("acts", ui.Box { gap: 6.0 }) { mut v =>
+                    if s.wanted { button(mut v, "halt", "Stop", false, .Halt { slot: f.slot }) } else { button(mut v, "run", "Start", true, .Run { slot: f.slot }) }
+                    button(mut v, "edit", if a.editing == f.slot { "Close" } else { "Settings" }, a.editing == f.slot, .Open { slot: f.slot })
+                    if f.proto == .Internet || f.proto.radio() {
+                        button(mut v, "tx", if f.send { "Sending: on" } else { "Sending: off" }, f.send, .ToggleSend { slot: f.slot })
+                    }
+                }
+                if a.editing == f.slot { port_settings(a, f, mut v) }
+            }
+        }
+        small(mut v, "addl", "Add an interface", c_muted())
+        v.row("add1", ui.Box { gap: 6.0 }) { mut v =>
+            button(mut v, "k", "KISS TNC", false, .Add { proto: .Kiss })
+            button(mut v, "a", "AGWPE", false, .Add { proto: .Agwpe })
+            button(mut v, "t", "Text TNC", false, .Add { proto: .Text })
+        }
+        v.row("add2", ui.Box { gap: 6.0 }) { mut v =>
+            button(mut v, "g", "GPS", false, .Add { proto: .Gps })
+            button(mut v, "w", "Weather", false, .Add { proto: .Weather })
+            button(mut v, "i", "Internet", false, .Add { proto: .Internet })
+        }
+        small(mut v, "gatel", "iGate: ${a.gate.to_net} to the internet, ${a.gate.to_air} to the air", c_muted())
+        button(mut v, "g1", if a.set.gate_net { "Air to internet: on" } else { "Air to internet: off" }, a.set.gate_net, .ToggleGateNet)
+        button(mut v, "g2", if a.set.gate_air { "Messages to the air: on" } else { "Messages to the air: off" }, a.set.gate_air, .ToggleGateAir)
+        small(mut v, "gaten", "The iGate also needs sending switched on for the side it sends to.", c_faint())
+        if a.fix.ok { small(mut v, "fix", "GPS: ${degrees(a.fix.lat)}, ${degrees(a.fix.lon)}${if a.fix.has_alt { ", ${a.fix.alt_m.round().to_i64()} m, ${a.fix.sats} satellites" } else { "" }}", c_teal()) }
+        button(mut v, "save", "Save", true, .Save)
+    }
+}
+
+fn port_settings(a: App, f: Iface, mut v: ui.View<Msg>) {
+    labelled(mut v, "host", "Host name, or serial port such as /dev/ttyUSB0", f.host, .Host)
+    if f.proto != .Internet {
+        button(mut v, "find", "Show serial ports", false, .FindPorts)
+        if a.looked {
+            if a.ports.is_empty() { small(mut v, "nop", "None found", c_faint()) }
+            for i in 0..a.ports.len() {
+                let p = a.ports[i]
+                v.col_ix(i, ui.Box { pad: ui.Insets.xy(4.0, 2.0) }) { mut v =>
+                    v.on_click(.UsePort { path: p.clone() })
+                    small(mut v, "p", p.replace("/dev/serial/by-id/", "").replace("usb-", "").replace("_", " "), c_accent())
+                }
+            }
+            small(mut v, "care", "Opening a port can key a radio whose PTT is on RTS or DTR. Do not choose a radio's control port.", c_red())
+        }
+    }
+    labelled(mut v, "port", if f.serial() { "Speed in baud" } else { "Port" }, f.port, .Port)
+    if f.proto == .Internet { labelled(mut v, "filter", "Filter: r/latitude/longitude/km", f.extra, .Extra) }
+    if f.proto.radio() { labelled(mut v, "path", "Digipeater path", f.extra, .Extra) }
+    if f.proto == .Kiss || f.proto == .Agwpe { labelled(mut v, "chan", "Radio channel, 0 for the first", f.chan, .Chan) }
+    button(mut v, "on", if f.on { "Starts with Connect: yes" } else { "Starts with Connect: no" }, f.on, .ToggleOn { slot: f.slot })
+    button(mut v, "del", "Remove this interface", false, .Remove { slot: f.slot })
+}
+
+fn setup(a: App, mut v: ui.View<Msg>) {
+    v.scroll("setup", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+        labelled(mut v, "call", "My callsign, with SSID if any", a.set.call, .Call)
+        labelled(mut v, "lat", "My latitude, degrees north", a.set.lat, .Lat)
+        labelled(mut v, "lon", "My longitude, degrees east", a.set.lon, .Lon)
+        if a.home() is .Some((lat, lon)) {
+            small(mut v, "loc", "Locator ${aprs_core.locator(lat, lon)}${if a.set.home() is .None { ", from the GPS" } else { "" }}", c_teal())
+        }
+        labelled(mut v, "sym", "My symbol, two characters", a.set.symbol, .Symbol)
+        labelled(mut v, "com", "Position comment", a.set.comment, .Comment)
+        say_text(mut v, "about", "My station", c_accent(), 1.0)
+        labelled(mut v, "op", "Operator name", a.set.operator, .Operator)
+        labelled(mut v, "town", "Town (QTH)", a.set.town, .Town)
+        labelled(mut v, "radio", "Radio", a.set.radio, .Radio)
+        labelled(mut v, "ant", "Antenna", a.set.antenna, .Antenna)
+        labelled(mut v, "watts", "Power in watts", a.set.watts, .Watts)
+        labelled(mut v, "height", "Antenna height above the surroundings, metres", a.set.height, .Height)
+        labelled(mut v, "gain", "Antenna gain in dB", a.set.gain, .Gain)
+        labelled(mut v, "beam", "Beam direction in degrees, empty for all round", a.set.beam, .Beam)
+        button(mut v, "tell", if a.set.tell { "Send station details: yes" } else { "Send station details: no" }, a.set.tell, .ToggleTell)
+        small(mut v, "sent", "Send my position will send:", c_muted())
+        small(mut v, "sent1", if a.set.remark().is_empty() { "position only" } else { "position, ${a.set.remark()}" }, c_ink())
+        if a.set.tell && !a.set.about().is_empty() { small(mut v, "sent2", "status, ${a.set.about()[1..]}", c_ink()) }
+        if a.set.tell && !a.set.phg().is_empty() { small(mut v, "sent3", "${a.set.phg()} means ${aprs_core.phg_words(a.set.phg())}", c_faint()) }
+        button(mut v, "here", "Use the middle of the map as my position", false, .HomeHere)
+        button(mut v, "save", "Save", true, .Save)
+    }
+}
+
+fn map_view(a: App, mut v: ui.View<Msg>, w: f32, h: f32) {
+    if w < 50.0 || h < 50.0 { return }
+    let st = v.style(ui.Style { bg: .Some(c_map()), clip_children: true })
+    let size = ui.Size { w: w, h: h }
+    // The library also runs `draw` just to find out what an event hits; pictures play no part in that.
+    let show = !v.is_probe
+    let streets = a.street_shown() && !a.sheets[a.front].is_none()
+    // The offline map shows through until every street picture is there.
+    let lines = show && !streets
+    v.stack("map", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: st }) { mut v =>
+        v.stack("lines", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+            for part in 0..(if lines { (a.segs.len() + 255) / 256 } else { 0u64 }) {
+                v.col_ix(part, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+                    v.canvas_static("c", size) { mut c =>
+                        c.set_clip(ui.Rect.new(0.0, 0.0, w, h))
+                        let end = if part * 256 + 256 < a.segs.len() { part * 256 + 256 } else { a.segs.len() }
+                        for i in part * 256..end { map_line(a.segs[i], mut c, w / 2.0, h / 2.0) }
+                    }
+                }
+            }
+        }
+        v.stack("towns", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+            if lines { for m in a.marks {
+                let x = m.x + w / 2.0
+                let y = m.y + h / 2.0
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x - 1.5, y - 1.5, 3.0, 3.0), fill: c_faint(), radius: 1.5 })
+                let _ = v.paint_text(a.map.places[m.place].name, ui.PaintText {
+                    at: ui.Rect.new(x + 5.0, y - 8.0, 160.0, 16.0), color: c_faint(), font: font(0.8),
+                })
+            } }
+        }
+        if show && streets { v.image("streets", ui.Size { w: a.sheet_w, h: a.sheet_h }, a.sheets[a.front]) }
+        if show && a.trails { trails(a, mut v, w, h) }
+        if show { markers(a, mut v, w, h) }
+        if show && (a.labels || !a.picked.is_empty()) { names(a, mut v, w, h) }
+        if show { own_place(a, mut v, w, h) }
+        tools(a, mut v, w, h)
+    }
+    v.on_input { move e =>
+        let (x, y, rw, rh) = (e.x, e.y, e.rect.w, e.rect.h)
+        match e.kind {
+            .Down { button: b, .. } => if b == ui.Button.Left { .Send(.Press { x: x, y: y }) } else { .Pass }
+            .Move => if a.held { .Send(.Drag { x: x, y: y }) } else { .Send(.Hover { x: x, y: y, w: rw, h: rh }) }
+            .Up { .. } => .Send(.Drop { x: x, y: y, w: rw, h: rh })
+            .Cancel => .Send(.Drop { x: -9999.0, y: -9999.0, w: rw, h: rh })
+            .Wheel { dy, .. } => if dy == 0.0 { .Take } else { .Send(.Wheel { x: x, y: y, w: rw, h: rh, by: if dy > 0.0 { -0.35 } else { 0.35 } }) }
+            _ => .Pass
+        }
+    }
+}
+
+fn map_line(s: Seg, mut c: ui.canvas.Ctx, ox: f32, oy: f32) {
+    let (ink, width) = if s.layer == COAST { (rgb(112u8, 134u8, 134u8), 1.3f32) } else if s.layer == BORDER { (rgb(168u8, 128u8, 84u8), 1.3f32) }
+        else if s.layer == STATE { (rgb(74u8, 68u8, 60u8), 0.9f32) } else { (rgb(46u8, 76u8, 88u8), 0.9f32) }
+    c.line(ui.canvas.Pt.new(s.x0 + ox, s.y0 + oy), ui.canvas.Pt.new(s.x1 + ox, s.y1 + oy), ui.canvas.StrokeStyle { width: width, ink: ink })
+}
+
+/// Where a station is on the map, when it is in view.
+fn App.spot(a: App, s: aprs_core.Station, w: f32, h: f32) -> Option<(f32, f32)> {
+    if !s.has_pos || !s.live { return .None }
+    let k = zoom_scale(a.z)
+    let x = ((s.x - a.cx) * k).to_f32() + w / 2.0
+    let y = ((s.y - a.cy) * k).to_f32() + h / 2.0
+    if x < -10.0 || y < -10.0 || x > w + 10.0 || y > h + 10.0 { return .None }
+    .Some((x, y))
+}
+
+fn trails(a: App, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let k = zoom_scale(a.z)
+    v.canvas_static("trails", ui.Size { w: w, h: h }) { mut c =>
+        c.set_clip(ui.Rect.new(0.0, 0.0, w, h))
+        // The chosen station first, so that it is never the one left out.
+        for pass in 0..2u64 {
+            for s in a.db.stations {
+                let chosen = s.name == a.picked
+                if s.trail.len() < 2 || !s.live || chosen != (pass == 0) { continue }
+                let ink = if a.street_shown() { if chosen { rgb(190u8, 60u8, 20u8) } else { rgb(20u8, 90u8, 150u8) } } else if chosen { c_accent() } else { c_teal().with_alpha(0.6) }
+                for i in 1..s.trail.len() {
+                    let p = s.trail[i - 1]
+                    let q = s.trail[i]
+                    c.line(
+                        ui.canvas.Pt.new(((p.x - a.cx) * k).to_f32() + w / 2.0, ((p.y - a.cy) * k).to_f32() + h / 2.0),
+                        ui.canvas.Pt.new(((q.x - a.cx) * k).to_f32() + w / 2.0, ((q.y - a.cy) * k).to_f32() + h / 2.0),
+                        ui.canvas.StrokeStyle { width: if chosen { 2.4 } else { 1.6 }, ink: ink },
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// A blue dot where we are.
+fn own_place(a: App, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let .Some((lat, lon)) = a.home() else { return }
+    let (mx, my) = aprs_core.mercator(lat, lon)
+    let k = zoom_scale(a.z)
+    let x = ((mx - a.cx) * k).to_f32() + w / 2.0
+    let y = ((my - a.cy) * k).to_f32() + h / 2.0
+    if x < 0.0 || y < 0.0 || x > w || y > h { return }
+    v.stack("me", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x - 8.0, y - 8.0, 16.0, 16.0), fill: rgb(255u8, 255u8, 255u8), radius: 8.0 })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x - 5.5, y - 5.5, 11.0, 11.0), fill: rgb(30u8, 110u8, 230u8), radius: 5.5 })
+    }
+}
+
+const MAX_MARKERS: u64 = 700
+
+fn markers(a: App, mut v: ui.View<Msg>, w: f32, h: f32) {
+    v.stack("markers", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+        let n = 0u64
+        for i in 0..a.db.stations.len() {
+            let s = a.db.stations[i]
+            let .Some((x, y)) = a.spot(s, w, h) else { continue }
+            if n >= MAX_MARKERS { break }
+            n += 1
+            let id = a.icons.find(s.table, s.symbol)
+            // Padding places the picture; it cannot be negative, so the edge is shaved off.
+            let left = if x > 10.0 { x - 10.0 } else { 0.0 }
+            let top = if y > 10.0 { y - 10.0 } else { 0.0 }
+            v.col_ix(i, ui.Box { w: .Fixed { pt: left + 20.0 }, h: .Fixed { pt: top + 20.0 }, pad: ui.Insets { left: left, top: top } }) { mut v =>
+                if id.is_none() {
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left + 6.0, top + 6.0, 8.0, 8.0), fill: c_accent(), radius: 4.0 })
+                } else {
+                    v.image("i", ui.Size { w: 20.0, h: 20.0 }, id)
+                }
+            }
+        }
+    }
+}
+
+fn names(a: App, mut v: ui.View<Msg>, w: f32, h: f32) {
+    v.stack("names", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+        let n = 0u64
+        // A name is left out where it would run into one already written.
+        let taken: Vec<(f32, f32)> = []
+        if a.station(a.picked) is .Some(i) {
+            if a.spot(a.db.stations[i], w, h) is .Some(p) { taken.push(p) }
+        }
+        for s in a.db.stations {
+            let chosen = s.name == a.picked
+            if !a.labels && !chosen { continue }
+            let .Some((x, y)) = a.spot(s, w, h) else { continue }
+            if n >= MAX_MARKERS && !chosen { continue }
+            n += 1
+            if chosen {
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect.new(x - 15.0, y - 15.0, 30.0, 30.0), fill: ui.Color.clear(), radius: 15.0, border_w: 2.0, border_color: c_accent(),
+                })
+            }
+            // An overlay is a letter or digit written on the symbol.
+            if s.table != 47u8 && s.table != 92u8 {
+                let _ = v.paint_text(std.text.from_utf8_lossy([s.table]), ui.PaintText {
+                    at: ui.Rect.new(x - 10.0, y - 8.0, 20.0, 16.0), color: rgb(255u8, 255u8, 255u8), font: ui.Font { scale: 0.8, face: ui.FACE_BOLD, align: .Center },
+                })
+            }
+            let crowded = taken.any { q => (q.0 - x).abs() < 76.0 && (q.1 - y).abs() < 13.0 }
+            if crowded && !chosen { continue }
+            taken.push((x, y))
+            if a.street_shown() {
+                // The street map is light; a dark plate keeps the name readable.
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x + 10.0, y - 8.0, s.name.len().to_f32() * 7.2 + 7.0, 16.0), fill: c_panel(), radius: 4.0 })
+            }
+            let _ = v.paint_text(s.name, ui.PaintText {
+                at: ui.Rect.new(x + 13.0, y - 8.0, 120.0, 16.0), color: if chosen { c_accent() } else { c_ink() }, font: font(0.82),
+            })
+        }
+    }
+}
+
+/// Buttons, scale and pointer position along the bottom of the map.
+fn tools(a: App, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let (lat, _) = aprs_core.unmercator(a.cx, a.cy)
+    let km_per_pt = 40075.0 * std.f64.cos(lat * std.f64.PI / 180.0) / zoom_scale(a.z)
+    let km = 0.1
+    for step in [0.1f64, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0] {
+        if step / km_per_pt <= 130.0 { km = step }
+    }
+    let bar = v.style(ui.Style { bg: .Some(c_panel().with_alpha(0.92)), radius: 8.0 })
+    v.col("tools", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, justify: .End, pad: ui.Insets.all(12.0) }) { mut v =>
+        v.row("bar", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets.all(6.0), style: bar }) { mut v =>
+            button(mut v, "in", "+", false, .Zoom { by: 1.0 })
+            button(mut v, "out", "−", false, .Zoom { by: -1.0 })
+            button(mut v, "home", "Home", false, .GoHome)
+            button(mut v, "names", "Names", a.labels, .ToggleLabels)
+            button(mut v, "trails", "Trails", a.trails, .ToggleTrails)
+            button(mut v, "streets", "Streets", a.set.streets, .ToggleStreets)
+            v.rect("scale", ui.Box { w: .Fixed { pt: (km / km_per_pt).to_f32() }, h: .Fixed { pt: 3.0 }, style: v.style(ui.Style { bg: .Some(c_muted()) }) })
+            say_text(mut v, "km", if km < 1.0 { "${(km * 1000.0).round().to_u64()} m" } else { "${km.round().to_u64()} km" }, c_muted(), 0.85)
+            say_text(mut v, "at", a.hover, c_muted(), 0.85)
+            if a.street_view() {
+                if a.streets.offline { say_text(mut v, "net", "street map server not reachable", c_red(), 0.85) }
+                say_text(mut v, "osm", "© OpenStreetMap contributors", c_muted(), 0.8)
+            }
+        }
+    }
+}

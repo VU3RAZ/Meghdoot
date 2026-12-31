@@ -1,0 +1,714 @@
+namespace aprs_app
+
+// Meghdoot: start-up and the update step. Drawing is in draw.blood.
+
+pub const SIDE: f32 = 350.0
+pub const HEAD: f32 = 52.0
+pub const FOOT: f32 = 26.0
+
+@derive(Copy, Eq)
+pub enum Tab { Stations, Messages, Raw, Ports, Setup }
+
+@derive(Copy, Eq)
+pub enum Field { Search, Call, Lat, Lon, Symbol, Comment, Operator, Town, Radio, Antenna, Watts, Height, Gain, Beam, To, Text, Host, Port, Chan, Extra }
+
+@derive(Eq)
+pub enum Msg {
+    Tick
+    Connect
+    Disconnect
+    Show { tab: Tab }
+    Edit { field: Field, text: str }
+    Quit
+    Add { proto: Proto }
+    Open { slot: u64 }
+    Remove { slot: u64 }
+    Run { slot: u64 }
+    Halt { slot: u64 }
+    ToggleSend { slot: u64 }
+    ToggleOn { slot: u64 }
+    ToggleGateNet
+    ToggleGateAir
+    FindPorts
+    UsePort { path: str }
+    ToggleLabels
+    ToggleTrails
+    ToggleStreets
+    ToggleTell
+    ToggleMine
+    Save
+    HomeHere
+    Beacon
+    SendText
+    Pick { name: str }
+    Reply { to: str }
+    Center
+    Follow
+    Press { x: f32, y: f32 }
+    Drag { x: f32, y: f32 }
+    Drop { x: f32, y: f32, w: f32, h: f32 }
+    Hover { x: f32, y: f32, w: f32, h: f32 }
+    Wheel { x: f32, y: f32, w: f32, h: f32, by: f32 }
+    Zoom { by: f64 }
+    GoHome
+}
+
+/// What an interface is doing.
+pub struct State { wanted: bool, up: bool, ready: bool, text: str, packets: u64 }
+
+pub struct App {
+    set: Settings
+    db: aprs_core.Db
+    map: MapData
+    icons: Icons
+    tab: Tab
+    /// By slot number.
+    states: Vec<State>
+    gate: aprs_core.Gate
+    /// Slot of the interface whose settings are open; SLOTS for none.
+    editing: u64
+    ports: Vec<str>
+    looked: bool
+    fix: aprs_core.Fix
+    fix_at: u64
+    weather: str
+    weather_at: u64
+    note: str
+    now: u64
+    clock: str
+    /// Middle of the view in Mercator units, and the zoom level.
+    cx: f64
+    cy: f64
+    z: f64
+    /// Size of the map in points, as last seen.
+    vw: f32
+    vh: f32
+    streets: Streets
+    /// List of missing tiles to hand to the tile task.
+    ask: bool
+    /// The street map as pictures in the window; two take turns, so that a change is always seen.
+    sheets: Vec<ui.ImageId>
+    front: u64
+    sheet_w: f32
+    sheet_h: f32
+    wheel_at: u64
+    segs: Vec<Seg>
+    marks: Vec<Mark>
+    held: bool
+    moved: bool
+    px: f32
+    py: f32
+    hover: str
+    picked: str
+    follow: bool
+    labels: bool
+    trails: bool
+    mine: bool
+    search: str
+    to: str
+    text: str
+    next_id: u64
+    /// Station numbers for the list, last heard first.
+    order: Vec<u64>
+    shown: u64
+}
+
+pub const MAX_ROWS: u64 = 80
+const SECOND: u64 = 1000000000
+
+pub fn App.new(move set: Settings, move map: MapData, move icons: Icons) -> App {
+    let states: Vec<State> = []
+    for _ in 0..SLOTS { states.push(State { wanted: false, up: false, ready: false, text: "stopped", packets: 0 }) }
+    let a = App {
+        set: move set, db: aprs_core.Db.new(), map: move map, icons: move icons, tab: .Stations,
+        states: states, gate: aprs_core.Gate.new(), editing: SLOTS, ports: [], looked: false,
+        fix: aprs_core.Fix { ok: false, lat: 0.0, lon: 0.0, has_alt: false, alt_m: 0.0, sats: 0 }, fix_at: 0, weather: "", weather_at: 0,
+        note: "", now: 0, clock: "", cx: 0.0, cy: 0.0, z: 5.0, vw: 1280.0 - SIDE, vh: 800.0 - HEAD, streets: Streets.new(), ask: false,
+        sheets: [ui.ImageId.none(), ui.ImageId.none()], front: 0, sheet_w: 0.0, sheet_h: 0.0, wheel_at: 0, segs: [], marks: [],
+        held: false, moved: false, px: 0.0, py: 0.0, hover: "", picked: "", follow: false, labels: true,
+        trails: true, mine: true, search: "", to: "", text: "", next_id: 1, order: [], shown: 0,
+    }
+    a.go_home()
+    a
+}
+
+/// Our position: from the GPS while it is fresh, otherwise as entered under Setup.
+pub fn App.home(a: App) -> Option<(f64, f64)> {
+    if a.fix.ok && a.now < a.fix_at + 30 * SECOND { return .Some((a.fix.lat, a.fix.lon)) }
+    a.set.home()
+}
+
+pub fn App.iface(a: App, slot: u64) -> Option<u64> {
+    for i in 0..a.set.ifaces.len() { if a.set.ifaces[i].slot == slot { return .Some(i) } }
+    .None
+}
+
+pub fn App.running(a: App) -> bool { a.states.any { s => s.wanted } }
+
+/// One line about all interfaces, for the header.
+pub fn App.summary(a: App) -> (bool, str) {
+    let up = 0u64
+    let wanted = 0u64
+    let text = "offline"
+    for s in a.states {
+        if s.up { up += 1; text = s.text.clone() } else if s.wanted && up == 0 { text = s.text.clone() }
+        if s.wanted { wanted += 1 }
+    }
+    if wanted > 1 { text = "${up} of ${wanted} interfaces up" }
+    (up > 0, text)
+}
+
+fn App.look(mut a: App) {
+    a.z = std.f64.clamp(a.z, 2.0, a.max_zoom())
+    // Street pictures are sharp at whole levels only.
+    if a.set.streets && a.z >= STREET_ZOOM { a.z = a.z.round() }
+    a.cx = std.f64.clamp(a.cx, 0.0, 1.0)
+    a.cy = std.f64.clamp(a.cy, 0.0, 1.0)
+    a.map.view(a.cx, a.cy, a.z, a.vw.to_f64(), a.vh.to_f64(), mut a.segs, mut a.marks)
+    if a.street_view() {
+        if a.streets.look(tiles_in_view(a.cx, a.cy, a.z, a.vw.to_f64(), a.vh.to_f64())) { a.ask = true }
+    }
+}
+
+fn App.max_zoom(a: App) -> f64 { if a.set.streets { MAX_TILE_ZOOM } else { 16.0 } }
+
+/// Whether the street map is what the window shows now.
+pub fn App.street_view(a: App) -> bool { a.set.streets && a.z >= STREET_ZOOM }
+
+/// Whether there is a street picture to draw; without internet there may be none.
+pub fn App.street_shown(a: App) -> bool { a.street_view() && !a.streets.bare }
+
+/// Brings the street map in the window up to date.
+fn App.refresh(mut a: App, host: u64, jobs: std.sync.Channel<TileJob>, news: std.sync.Channel<TileNews>) needs { ui.WindowHost } {
+    for _ in 0..60u64 {
+        let got = news.try_recv()
+        match move got {
+            .Ok(n) => match move n {
+                .Got { id, rgba } => a.streets.add(id, move rgba)
+                .Net { ok } => a.streets.offline = !ok
+            }
+            .Err(_) => break
+        }
+    }
+    if a.ask {
+        a.ask = false
+        let _ = jobs.send(TileJob.Want { list: a.streets.missing.clone() })
+    }
+    if !a.street_view() || !a.streets.stale || a.vw < 50.0 || a.vh < 50.0 { return }
+    a.streets.stale = false
+    let w = a.vw.to_u64()
+    let h = a.vh.to_u64()
+    let picture = a.streets.paint(a.cx, a.cy, a.z, w, h)
+    let next = 1 - a.front
+    let id = ui.WindowHost.image(host, a.sheets[next].raw.to_u64(), std.buf.slice<u8>(picture, 0, w * h * 4), w, h)
+    a.sheets[next] = ui.ImageId { raw: id.to_u32() }
+    a.front = next
+    a.sheet_w = w.to_f32()
+    a.sheet_h = h.to_f32()
+}
+
+fn App.go_home(mut a: App) {
+    // India, until our own position is known.
+    let (lat, lon, z): (f64, f64, f64) = match a.home() { .Some((la, lo)) => (la, lo, 7.0), .None => (22.5, 80.0, 4.7) }
+    let (x, y) = aprs_core.mercator(lat, lon)
+    a.cx = x
+    a.cy = y
+    a.z = z
+    a.look()
+}
+
+/// Zooms by `by` levels and keeps the point (dx, dy) from the middle where it is.
+fn App.zoom(mut a: App, by: f64, dx: f64, dy: f64) {
+    let old = zoom_scale(a.z)
+    a.z = std.f64.clamp(a.z + by, 2.0, a.max_zoom())
+    if a.set.streets && a.z >= STREET_ZOOM { a.z = a.z.round() }
+    let new = zoom_scale(a.z)
+    a.cx += dx / old - dx / new
+    a.cy += dy / old - dy / new
+    a.look()
+}
+
+fn App.station(a: App, name: str) -> Option<u64> { a.db.index.lookup(name) }
+
+fn App.center(mut a: App) {
+    if a.station(a.picked) is .Some(i) {
+        if a.db.stations[i].has_pos {
+            a.cx = a.db.stations[i].x
+            a.cy = a.db.stations[i].y
+            a.look()
+        }
+    }
+}
+
+/// Selects the station nearest to a click, within 18 points.
+fn App.click(mut a: App, dx: f64, dy: f64) {
+    let k = zoom_scale(a.z)
+    let best = 18.0
+    let name = ""
+    for s in a.db.stations {
+        if !s.has_pos || !s.live { continue }
+        let d = std.f64.hypot((s.x - a.cx) * k - dx, (s.y - a.cy) * k - dy)
+        if d < best { best = d; name = s.name.clone() }
+    }
+    a.picked = name
+    a.follow = false
+    if !a.picked.is_empty() { a.tab = .Stations }
+}
+
+fn App.sort(mut a: App) {
+    let want = std.text.ascii_upper_str(a.search.trim())
+    let list: Vec<u64> = []
+    for i in 0..a.db.stations.len() {
+        if a.db.stations[i].live && (want.is_empty() || std.text.ascii_upper_str(a.db.stations[i].name).contains(want)) {
+            list.push(i)
+        }
+    }
+    list.sort_by { p, q => a.db.stations[q].heard.cmp(a.db.stations[p].heard) }
+    a.shown = list.len()
+    if list.len() > MAX_ROWS { list.truncate(MAX_ROWS) }
+    a.order = move list
+}
+
+fn bytes_of(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in std.bytes.of_str(s) { out.push(c) }
+    out
+}
+
+/// Whether we may transmit on interface number `i`.
+fn App.can_send(a: App, i: u64) -> bool {
+    let f = a.set.ifaces[i]
+    f.send && a.states[f.slot].ready && (!f.proto.radio() || aprs_core.radio_call(a.call()))
+}
+
+/// Sends one packet of ours on interface number `i`.
+fn App.send_on(a: App, i: u64, info: str, links: Vec<std.sync.Channel<Cmd>>) {
+    let f = a.set.ifaces[i]
+    let path = std.text.ascii_upper_str(f.extra.trim())
+    let via = if !f.proto.radio() { ",TCPIP*" } else if path.is_empty() { "" } else { ",${path}" }
+    let _ = links[f.slot].send(Cmd.Send { line: bytes_of("${a.call()}>APZBLD${via}:${info}") })
+}
+
+/// Sends one packet of ours on every interface that may transmit.
+fn App.transmit(a: App, info: str, links: Vec<std.sync.Channel<Cmd>>) {
+    for i in 0..a.set.ifaces.len() { if a.can_send(i) { a.send_on(i, info, links) } }
+}
+
+fn App.start(mut a: App, i: u64, links: Vec<std.sync.Channel<Cmd>>) {
+    if a.call().len() < 3 { a.tab = .Setup; a.note = "Enter your callsign first"; return }
+    let f = a.set.ifaces[i]
+    if f.host.trim().is_empty() { a.tab = .Ports; a.editing = f.slot; a.note = "Enter an address or a serial port"; return }
+    let chan = std.num.parse_u64(f.chan.trim()) ?? 0
+    a.note = ""
+    a.states[f.slot].wanted = true
+    let _ = links[f.slot].send(Cmd.Start { job: Job {
+        proto: f.proto, serial: f.serial(), host: f.host.trim(), port: f.port.trim(), chan: (chan % 16).to_u8(),
+        extra: f.extra.trim(), send: f.send, call: a.call(),
+    } })
+}
+
+fn App.halt(mut a: App, slot: u64, links: Vec<std.sync.Channel<Cmd>>) {
+    a.states[slot].wanted = false
+    a.states[slot].ready = false
+    let _ = links[slot].send(Cmd.Stop)
+}
+
+/// Starts again what is running, so that changed settings take effect.
+fn App.restart(mut a: App, links: Vec<std.sync.Channel<Cmd>>) {
+    for i in 0..a.set.ifaces.len() { if a.states[a.set.ifaces[i].slot].wanted { a.start(i, links) } }
+}
+
+/// Passes a packet between the air and the internet when the iGate is on.
+fn App.pass_on(mut a: App, i: u64, line: [u8], links: Vec<std.sync.Channel<Cmd>>) {
+    let me = a.call()
+    if a.set.ifaces[i].proto.radio() {
+        let _ = a.gate.heard(line, a.now)
+        if !a.set.gate_net { return }
+        for k in 0..a.set.ifaces.len() {
+            if a.set.ifaces[k].proto != .Internet || !a.can_send(k) { continue }
+            if a.gate.from_air(line, me, a.set.gate_air, a.now) is .Some(p) { let _ = links[a.set.ifaces[k].slot].send(Cmd.Send { line: p }) }
+            return
+        }
+    } else if a.set.ifaces[i].proto == .Internet && a.set.gate_air {
+        for k in 0..a.set.ifaces.len() {
+            if !a.set.ifaces[k].proto.radio() || !a.can_send(k) { continue }
+            let path = std.text.ascii_upper_str(a.set.ifaces[k].extra.trim())
+            if a.gate.from_net(line, me, path, a.now) is .Some(p) { let _ = links[a.set.ifaces[k].slot].send(Cmd.Send { line: p }) }
+            return
+        }
+    }
+}
+
+fn App.call(a: App) -> str { std.text.ascii_upper_str(a.set.call.trim()) }
+
+fn App.may_send(mut a: App) -> bool {
+    for i in 0..a.set.ifaces.len() { if a.can_send(i) { return true } }
+    a.note = if !a.running() { "Connect first" } else if !aprs_core.radio_call(a.call()) { "This callsign cannot be used on the air" } else { "Sending is off on every interface that is up. See Ports" }
+    false
+}
+
+fn App.edit(mut a: App, field: Field, text: str) {
+    let t = text.clone()
+    match field {
+        .Search => { a.search = t; a.sort() }
+        .Call => a.set.call = t
+        .Lat => a.set.lat = t
+        .Lon => a.set.lon = t
+        .Symbol => a.set.symbol = t
+        .Comment => a.set.comment = t
+        .Operator => a.set.operator = t
+        .Town => a.set.town = t
+        .Radio => a.set.radio = t
+        .Antenna => a.set.antenna = t
+        .Watts => a.set.watts = t
+        .Height => a.set.height = t
+        .Gain => a.set.gain = t
+        .Beam => a.set.beam = t
+        .To => a.to = t
+        .Text => a.text = t
+        _ => {
+            let .Some(i) = a.iface(a.editing) else { return }
+            match field {
+                .Host => a.set.ifaces[i].host = t
+                .Port => a.set.ifaces[i].port = t
+                .Chan => a.set.ifaces[i].chan = t
+                _ => a.set.ifaces[i].extra = t
+            }
+        }
+    }
+}
+
+/// Queues our message; the timer sends it.
+fn App.compose(mut a: App) {
+    let to = std.text.ascii_upper_str(a.to.trim())
+    let text = a.text.trim()
+    if to.is_empty() || to.len() > 9 || text.is_empty() { a.note = "Fill in a callsign and a text"; return }
+    if !a.may_send() { return }
+    // 67 characters is the limit, and { | ~ have a meaning of their own.
+    let clean = std.bytes.Bytes.new()
+    for c in std.bytes.of_str(text) {
+        if clean.len() < 67 && c >= 32u8 && c != 123u8 && c != 124u8 && c != 126u8 { clean.push_byte(c) }
+    }
+    let id = "${a.next_id}"
+    a.next_id = a.next_id % 99999 + 1
+    let from = a.call()
+    let clock = a.clock.clone()
+    a.db.add_chat(aprs_core.Chat {
+        from: from, to: to, text: clean.into_str_lossy(), id: id, outgoing: true, acked: false, failed: false,
+        tries: 0, next_ns: a.now, clock: clock,
+    })
+    a.text = ""
+}
+
+/// Messages of ours that are due: first at once, then after 30, 60, 120 and 240 seconds.
+fn App.due(mut a: App) -> Vec<str> {
+    let out: Vec<str> = []
+    let any = false
+    for i in 0..a.set.ifaces.len() { if a.can_send(i) { any = true } }
+    if !any { return out }
+    for i in 0..a.db.chats.len() {
+        let c = a.db.chats[i]
+        if !c.outgoing || c.acked || c.failed || a.now < c.next_ns { continue }
+        if c.tries >= 5 { a.db.chats[i].failed = true; continue }
+        let line = aprs_core.message_info(c.to, c.text, c.id)
+        let wait = 30u64 << c.tries
+        a.db.chats[i].tries += 1
+        a.db.chats[i].next_ns = a.now + wait * SECOND
+        out.push(line)
+    }
+    out
+}
+
+fn wall_clock(fmt: str) -> str needs { std.sys.Clock } {
+    std.time.format_civil(std.time.utc(std.sys.Clock.wall()), fmt)
+}
+
+fn App.tick(mut a: App, links: Vec<std.sync.Channel<Cmd>>, events: std.sync.Channel<Event>) needs { std.sys.Clock } {
+    a.now = std.sys.Clock.now()
+    a.clock = wall_clock("%H:%M:%S")
+    let me = a.call()
+    let any = false
+    for _ in 0..3000u64 {
+        let got = events.try_recv()
+        match move got {
+            .Ok(e) => match move e {
+                .Link { slot, up, ready, text } => { a.states[slot].up = up; a.states[slot].ready = ready; a.states[slot].text = text }
+                .Place { fix } => {
+                    // RMC sentences have no altitude; keep the last one.
+                    if !fix.has_alt { fix.has_alt = a.fix.has_alt; fix.alt_m = a.fix.alt_m; fix.sats = a.fix.sats }
+                    a.fix = fix
+                    a.fix_at = a.now
+                }
+                .Weather { text } => { a.weather = text; a.weather_at = a.now }
+                .Line { slot, line } => {
+                    any = true
+                    let .Some(i) = a.iface(slot) else { continue }
+                    a.states[slot].packets += 1
+                    a.pass_on(i, line, links)
+                    let text = std.text.from_utf8_lossy(line)
+                    let h = a.db.line(text, me, a.now, a.clock)
+                    if h is .ForMe { from, id } {
+                        a.note = "Message from ${from}"
+                        // Answer where the message came from, or else wherever we can.
+                        if !id.is_empty() {
+                            let ack = aprs_core.message_info(from, "ack${id}", "")
+                            if a.can_send(i) { a.send_on(i, ack, links) } else { a.transmit(ack, links) }
+                        }
+                    }
+                }
+            }
+            .Err(_) => break
+        }
+    }
+    if any {
+        a.sort()
+        if a.follow { a.center() }
+    }
+    for info in a.due() { a.transmit(info, links) }
+}
+
+fn config_path() -> str needs { std.sys.Env } {
+    let own = std.sys.Env.var("MEGHDOOT_CONFIG") ?? ""
+    if !own.is_empty() { return own }
+    "${std.sys.Env.var("HOME") ?? "."}/.config/meghdoot.conf"
+}
+
+fn App.update(mut a: App, move msg: Msg, links: Vec<std.sync.Channel<Cmd>>, events: std.sync.Channel<Event>) needs { std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    match move msg {
+        .Tick => a.tick(links, events)
+        .Connect => {
+            let any = false
+            for i in 0..a.set.ifaces.len() { if a.set.ifaces[i].on { any = true; a.start(i, links) } }
+            if !any { a.tab = .Ports; a.note = "No interface is set to start with Connect" }
+        }
+        .Disconnect => { for s in 0..SLOTS { if a.states[s].wanted { a.halt(s, links) } } }
+        // Handled in step, which holds the window's commands.
+        .Quit => {}
+        .Add { proto } => {
+            let slot = 0u64
+            while slot < SLOTS && a.iface(slot) is .Some(_) { slot += 1 }
+            if slot == SLOTS { a.note = "There is room for ${SLOTS} interfaces" } else {
+                a.set.ifaces.push(Iface.new(slot, proto))
+                a.states[slot].text = "stopped"
+                a.states[slot].packets = 0
+                a.editing = slot
+            }
+        }
+        .Open { slot } => a.editing = if a.editing == slot { SLOTS } else { slot }
+        .Remove { slot } => {
+            if a.iface(slot) is .Some(i) {
+                a.halt(slot, links)
+                let _ = try a.set.ifaces.remove(i)
+                a.editing = SLOTS
+                a.note = "Removed. Press Save to keep it so"
+            }
+        }
+        .Run { slot } => { if a.iface(slot) is .Some(i) { a.start(i, links) } }
+        .Halt { slot } => a.halt(slot, links)
+        .ToggleSend { slot } => {
+            if a.iface(slot) is .Some(i) {
+                a.set.ifaces[i].send = !a.set.ifaces[i].send
+                if a.states[slot].wanted { a.start(i, links) }
+            }
+        }
+        .ToggleOn { slot } => { if a.iface(slot) is .Some(i) { a.set.ifaces[i].on = !a.set.ifaces[i].on } }
+        .ToggleGateNet => a.set.gate_net = !a.set.gate_net
+        .ToggleGateAir => a.set.gate_air = !a.set.gate_air
+        .FindPorts => { a.ports = serial_ports(); a.looked = true }
+        .UsePort { path } => { if a.iface(a.editing) is .Some(i) { a.set.ifaces[i].host = path } }
+        .Show { tab } => a.tab = tab
+        .Edit { field, text } => a.edit(field, text)
+        .ToggleLabels => a.labels = !a.labels
+        .ToggleTrails => a.trails = !a.trails
+        .ToggleTell => a.set.tell = !a.set.tell
+        .ToggleStreets => { a.set.streets = !a.set.streets; a.look() }
+        .ToggleMine => a.mine = !a.mine
+        .Save => {
+            let r = try std.sys.write_text(config_path(), a.set.to_text())
+            a.note = if r.is_ok() { "Saved" } else { "Could not save ${config_path()}" }
+            if r.is_ok() { a.restart(links); a.note = "Saved" }
+        }
+        .HomeHere => {
+            let (lat, lon) = aprs_core.unmercator(a.cx, a.cy)
+            a.set.lat = degrees(lat)
+            a.set.lon = degrees(lon)
+            a.note = "Position taken from the middle of the map. Press Save to keep it"
+        }
+        .Beacon => {
+            if a.may_send() {
+                match a.home() {
+                    .Some((lat, lon)) => {
+                        // A fresh weather report goes out with the weather station symbol.
+                        let wx = !a.weather.is_empty() && a.now < a.weather_at + 300 * SECOND
+                        let t = if wx { "/_" } else if a.set.symbol.len() == 2 && a.set.symbol.byte(0) < 128u8 { a.set.symbol.clone() } else { "/-" }
+                        let info = aprs_core.position_info(lat, lon, t[0..1], t[1..2], if wx { "${a.weather}${a.set.comment}" } else { a.set.remark() })
+                        a.transmit(info, links)
+                        a.note = "Position sent"
+                        let about = a.set.about()
+                        if a.set.tell && !about.is_empty() {
+                            a.transmit(about, links)
+                            a.note = "Position and station details sent"
+                        }
+                    }
+                    .None => a.note = "Enter your position under Setup, or start a GPS"
+                }
+            }
+        }
+        .SendText => a.compose()
+        .Pick { name } => { a.picked = name; a.follow = false; a.center() }
+        .Reply { to } => { a.to = to; a.tab = .Messages }
+        .Center => a.center()
+        .Follow => { a.follow = !a.follow; a.center() }
+        .Press { x, y } => { a.held = true; a.moved = false; a.px = x; a.py = y }
+        .Drag { x, y } => {
+            if a.held {
+                let dx = (x - a.px).to_f64()
+                let dy = (y - a.py).to_f64()
+                if a.moved || dx.abs() + dy.abs() > 4.0 {
+                    a.moved = true
+                    a.follow = false
+                    let k = zoom_scale(a.z)
+                    a.cx -= dx / k
+                    a.cy -= dy / k
+                    a.px = x
+                    a.py = y
+                    a.look()
+                }
+            }
+        }
+        .Drop { x, y, w, h } => {
+            if a.held && !a.moved { a.click((x - w / 2.0).to_f64(), (y - h / 2.0).to_f64()) }
+            a.held = false
+        }
+        .Hover { x, y, w, h } => {
+            if w != a.vw || h != a.vh { a.vw = w; a.vh = h; a.look() }
+            let k = zoom_scale(a.z)
+            let (lat, lon) = aprs_core.unmercator(a.cx + (x - w / 2.0).to_f64() / k, a.cy + (y - h / 2.0).to_f64() / k)
+            a.hover = "${degrees(lat)}, ${degrees(lon)}"
+            if a.home() is .Some((la, lo)) {
+                let (km, brg) = aprs_core.distance(la, lo, lat, lon)
+                a.hover.push("   ${aprs_core.one(km)} km at ${brg.round().to_u64()}°")
+            }
+        }
+        .Wheel { x, y, w, h, by } => {
+            let step = by.to_f64()
+            if a.street_view() {
+                // Whole levels, but not ten at once when a touchpad sends a burst.
+                let t = std.sys.Clock.now()
+                if t < a.wheel_at + 120000000 { return }
+                a.wheel_at = t
+                step = if by > 0.0 { 1.0 } else { -1.0 }
+            }
+            a.zoom(step, (x - w / 2.0).to_f64(), (y - h / 2.0).to_f64())
+        }
+        .Zoom { by } => a.zoom(by, 0.0, 0.0)
+        .GoHome => a.go_home()
+    }
+}
+
+/// Serial ports by the names that say what is plugged in, or by plain names.
+fn serial_ports() -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let named: Vec<std.sys.DirEntry> = std.sys.Fs.list("/dev/serial/by-id") ?? []
+    for e in named { if !e.name.starts_with(".") { out.push("/dev/serial/by-id/${e.name}") } }
+    if out.is_empty() {
+        let all: Vec<std.sys.DirEntry> = std.sys.Fs.list("/dev") ?? []
+        for e in all { if e.name.starts_with("ttyUSB") || e.name.starts_with("ttyACM") || e.name.starts_with("rfcomm") { out.push("/dev/${e.name}") } }
+    }
+    out.sort_by { p, q => p.cmp(q) }
+    out
+}
+
+/// A number with four decimals.
+pub fn degrees(v: f64) -> str {
+    let t = (v.abs() * 10000.0).round().to_u64()
+    "${if v < 0.0 && t > 0 { "-" } else { "" }}${t / 10000}.${aprs_core.pad(t % 10000, 4)}"
+}
+
+/// Where fetched street map tiles are kept.
+fn tile_dir() -> str needs { std.sys.Env } {
+    let cache = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+    if cache.is_empty() { cache = "${std.sys.Env.var("HOME") ?? "."}/.cache" }
+    "${cache}/meghdoot/tiles"
+}
+
+fn data_dir() -> str needs { std.sys.Env } { std.sys.Env.var("MEGHDOOT_DATA") ?? "data" }
+
+/// `--decode FILE` reads captured lines and reports what the decoder made of them.
+fn decode_file(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let bytes: Vec<u8> = std.sys.Fs.read(path) ?? []
+    let db = aprs_core.Db.new()
+    let placed = 0u64
+    let at = 0u64
+    while at < bytes.len() {
+        let end = std.bytes.find_byte(bytes, at, bytes.len(), 10u8)
+        let line = std.text.from_utf8_lossy(bytes[at..end]).trim()
+        at = end + 1
+        if line.is_empty() || line.starts_with("#") { continue }
+        let bad = db.bad
+        let _ = db.line(line, "", 1, "")
+        if db.bad > bad { std.sys.Stdio.eprintln("not decoded: ${line}") }
+        if aprs_core.decode_line(line) is .Some(r) {
+            if r.has_pos { placed += 1 } else if r.kind is .Position | .Object | .Item && r.live { std.sys.Stdio.eprintln("no position: ${line}") }
+        }
+    }
+    std.sys.Stdio.eprintln("${db.lines} lines, ${db.bad} not decoded, ${placed} with a position, ${db.stations.len()} stations, ${db.chats.len()} messages")
+    0u8
+}
+
+fn step(mut a: App, move m: Msg, move c: ui.Cmds<Msg>, links: Vec<std.sync.Channel<Cmd>>, events: std.sync.Channel<Event>, host: u64, jobs: std.sync.Channel<TileJob>, news: std.sync.Channel<TileNews>) -> ui.Cmds<Msg> needs { std.sys.Clock, std.sys.Fs, std.sys.Env, ui.WindowHost } {
+    // Quicker while pictures are on their way.
+    if m is .Tick { c.after(std.time.millis(if a.street_view() && !a.streets.missing.is_empty() { 50 } else { 200 }), .Tick) }
+    if m is .Quit { c.push(ui.Effect<Msg>.Quit) }
+    a.update(move m, links, events)
+    a.refresh(host, jobs, news)
+    move c
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() == 2 && args[0] == "--decode" { return decode_file(args[1]) }
+        let set = Settings.parse(std.sys.Fs.read_text(config_path()) ?? "")
+        let map_bytes: Vec<u8> = std.sys.Fs.read("${data_dir()}/world.amap") ?? []
+        let icon_bytes: Vec<u8> = std.sys.Fs.read("${data_dir()}/symbols.bin") ?? []
+        let win = ui.Window.open(1280.0, 800.0, "Meghdoot", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+        if !win.is_open() {
+            std.sys.Stdio.eprintln("Could not open a window")
+            return 2u8
+        }
+        let icons = load_icons(mut win, icon_bytes)
+        let app = App.new(move set, MapData.from_bytes(move map_bytes), move icons)
+        let links: Vec<std.sync.Channel<Cmd>> = []
+        for _ in 0..SLOTS { links.push(std.sync.Channel.new(0)) }
+        let events: std.sync.Channel<Event> = std.sync.Channel.new(0)
+        let jobs: std.sync.Channel<TileJob> = std.sync.Channel.new(0)
+        let news: std.sync.Channel<TileNews> = std.sync.Channel.new(0)
+        let host = win.host_handle()
+        let store = tile_dir()
+        if app.map.lines.is_empty() { app.note = "Map file not found: ${data_dir()}/world.amap" }
+        if (std.sys.Env.var("MEGHDOOT_AUTOCONNECT") ?? "") == "1" {
+            for i in 0..app.set.ifaces.len() { if app.set.ifaces[i].on { app.start(i, links) } }
+        }
+        scope {
+            let tasks = Vec.new_linear()
+            for i in 0..SLOTS { tasks.push_linear(fork { network(i, links[i], events) }) }
+            let fetcher = fork { tile_task(store, jobs, news) }
+            let scene = ui.Scene.new<Msg>(1280.0, 800.0)
+            // The first tick starts the timer, which then keeps itself going.
+            ui.dispatch_with(mut scene, mut app, .Tick, draw, { mut a, move m, move c => step(mut a, move m, move c, links, events, host, jobs, news) })
+            win.run_with(mut scene, mut app, 16u64, draw, { mut a, move m, move c => step(mut a, move m, move c, links, events, host, jobs, news) })
+            for i in 0..SLOTS { let _ = links[i].send(Cmd.Quit) }
+            let _ = jobs.send(TileJob.Quit)
+            // The window goes at once, even when a task is still waiting for the network.
+            win.close()
+            let _ = fetcher.join()
+            tasks.drain_with { move t => let _ = t.join() }
+        }
+        jobs.release()
+        news.release()
+        links.drain_with { move l => l.release() }
+        events.release()
+        0u8
+    }
+}

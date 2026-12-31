@@ -1,0 +1,137 @@
+namespace aprs_core
+
+// Position from a GPS receiver (NMEA) and readings from a weather station (Peet Bros Ultimeter,
+// or a line that is APRS weather already).
+
+pub struct Fix {
+    pub ok: bool
+    pub lat: f64
+    pub lon: f64
+    pub has_alt: bool
+    pub alt_m: f64
+    pub sats: u64
+}
+
+priv fn field(s: [u8], n: u64) -> str {
+    let from = 0u64
+    for _ in 0..n {
+        from = find(s, from, 44u8) + 1
+        if from > s.len() { return "" }
+    }
+    let end = find(s, from, 44u8)
+    let star = find(s, from, 42u8)
+    cut(s, from, if star < end { star } else { end })
+}
+
+priv fn hex(c: u8) -> Option<u64> {
+    if is_digit(c) { return .Some((c - 48u8).to_u64()) }
+    if c >= 65u8 && c <= 70u8 { return .Some((c - 55u8).to_u64()) }
+    if c >= 97u8 && c <= 102u8 { return .Some((c - 87u8).to_u64()) }
+    .None
+}
+
+priv fn nmea_sum_ok(s: [u8]) -> bool {
+    let star = find(s, 0, 42u8)
+    if star + 2 >= s.len() || at(s, 0) != 36u8 { return false }
+    let sum = 0u8
+    for c in s[1..star] { sum = sum ^ c }
+    let (.Some(h), .Some(l)) = (hex(s[star + 1]), hex(s[star + 2])) else { return false }
+    sum.to_u64() == h * 16 + l
+}
+
+/// "ddmm.mmmm" with its hemisphere, in degrees.
+priv fn nmea_angle(v: str, half: str, top: f64) -> Option<f64> {
+    let x = std.num.parse_f64(v) ?? -1.0
+    if !(x >= 0.0 && x <= top * 100.0) || v.is_empty() || half.is_empty() { return .None }
+    let deg = std.f64.floor(x / 100.0)
+    let r = deg + (x - deg * 100.0) / 60.0
+    if r > top { return .None }
+    .Some(if half == "S" || half == "W" { -r } else { r })
+}
+
+/// Reads a GGA or RMC sentence of any satellite system. None for all others.
+pub fn nmea(line: [u8]) -> Option<Fix> {
+    if !nmea_sum_ok(line) || find(line, 0, 44u8) != 6 { return .None }
+    let kind = cut(line, 3, 6)
+    let none = Fix { ok: false, lat: 0.0, lon: 0.0, has_alt: false, alt_m: 0.0, sats: 0 }
+    if kind == "GGA" {
+        let q = field(line, 6)
+        if q.is_empty() || q == "0" { return .Some(none) }
+        let .Some(lat) = nmea_angle(field(line, 2), field(line, 3), 90.0) else { return .Some(none) }
+        let .Some(lon) = nmea_angle(field(line, 4), field(line, 5), 180.0) else { return .Some(none) }
+        let alt = field(line, 9)
+        let sats = std.num.parse_u64(field(line, 7)) ?? 0
+        return .Some(Fix { ok: true, lat: lat, lon: lon, has_alt: !alt.is_empty(), alt_m: std.num.parse_f64(alt) ?? 0.0, sats: sats })
+    }
+    if kind == "RMC" {
+        if field(line, 2) != "A" { return .Some(none) }
+        let .Some(lat) = nmea_angle(field(line, 3), field(line, 4), 90.0) else { return .Some(none) }
+        let .Some(lon) = nmea_angle(field(line, 5), field(line, 6), 180.0) else { return .Some(none) }
+        return .Some(Fix { ok: true, lat: lat, lon: lon, has_alt: false, alt_m: 0.0, sats: 0 })
+    }
+    .None
+}
+
+/// Four hexadecimal digits at `i`; None for "----".
+priv fn hex4(s: [u8], i: u64) -> Option<u64> {
+    let v = 0u64
+    for k in 0..4u64 {
+        let .Some(d) = hex(at(s, i + k)) else { return .None }
+        v = v * 16 + d
+    }
+    .Some(v)
+}
+
+/// Tenths of km/h as miles per hour.
+priv fn mph(v: u64) -> u64 { (v.to_f64() * 0.0621371).round().to_u64() }
+
+/// Weather part of an APRS position: "ddd/sssgGGGtTTTP...h..b.....".
+/// Takes Ultimeter packet mode ($ULTW), data logging mode (!!), or a line in that form already.
+pub fn weather_text(line: [u8]) -> Option<str> {
+    if at(line, 3) == 47u8 && at(line, 7) == 103u8 && line.len() < 60 && digits(line, 0, 3, false).is_some() {
+        return .Some(cut(line, 0, line.len()).trim())
+    }
+    // Places in the record: wind, average wind, rain today, humidity.
+    let (from, avg, today, humid) = if at(line, 0) == 36u8 && cut(line, 1, 5) == "ULTW" { (5u64, 48u64, 44u64, 32u64) }
+        else if at(line, 0) == 33u8 && at(line, 1) == 33u8 { (2u64, 44u64, 40u64, 24u64) } else { return .None }
+    let s = line[from..]
+    if s.len() < 28 { return .None }
+    let first = hex4(s, 0)
+    let mean = hex4(s, avg)
+    let out = match hex4(s, 4) { .Some(d) => pad(((d & 255).to_f64() * 360.0 / 256.0).round().to_u64(), 3), .None => "..." }
+    out.push(match mean { .Some(v) => "/${pad(mph(v), 3)}", .None => match first { .Some(v) => "/${pad(mph(v), 3)}", .None => "/..." } })
+    // Only packet mode gives the peak.
+    out.push(if from == 5 && mean is .Some(_) { match first { .Some(v) => "g${pad(mph(v), 3)}", .None => "g..." } } else { "g..." })
+    out.push(match hex4(s, 8) {
+        .Some(t) => {
+            let cold = t > 32767
+            let f = ((if cold { 65536 - t } else { t }).to_f64() / 10.0).round().to_u64()
+            if cold && f > 0 { "t-${pad(f, 2)}" } else { "t${pad(f, 3)}" }
+        }
+        .None => "t..."
+    })
+    if hex4(s, today) is .Some(v) { if v < 1000 { out.push("P${pad(v, 3)}") } }
+    if hex4(s, humid) is .Some(v) { if v <= 1000 { out.push("h${pad((v + 5) / 10 % 100, 2)}") } }
+    if hex4(s, 16) is .Some(v) { if v > 5000 && v < 12000 { out.push("b${pad(v, 5)}") } }
+    .Some(out)
+}
+
+test "gps sentences" {
+    let .Some(f) = nmea(b("$$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47")) else { assert false; return }
+    assert f.ok && f.lat > 48.1172 && f.lat < 48.1174 && f.lon > 11.516 && f.lon < 11.517 && f.has_alt && f.sats == 8
+    let .Some(r) = nmea(b("$$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A")) else { assert false; return }
+    assert r.ok && r.lat > 48.1172 && !r.has_alt
+    assert nmea(b("$$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*48")).is_none()
+    for s in ["", "$$", "$$GPGGA", "$$*00", "$$GPGGA,*7A", "$$GPRMC,,V,,,,,,,,,,N*53"] { if nmea(b(s)) is .Some(x) { assert !x.ok } }
+}
+
+test "weather stations" {
+    let .Some(w) = weather_text(b("$$ULTW0031003702CE0069----000086A00001----011901CC00000005")) else { assert false; return }
+    assert w == "077/000g003t072P000"
+    let .Some(l) = weather_text(b("!!00A4004601FF380E275502C103E8----005204D70001007B")) else { assert false; return }
+    assert l == "098/008g...t051P001h00b10069"
+    assert weather_text(b("220/004g005t077r000p000P000h50b09900")) is .Some(_)
+    assert weather_text(b("!!00")).is_none() && weather_text(b("hello there")).is_none() && weather_text([]).is_none()
+    let .Some(c) = weather_text(b("$$ULTW00310037FFCE0069----000086A00001----011901CC00000005")) else { assert false; return }
+    assert c.contains("t-05")
+}

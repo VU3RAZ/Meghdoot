@@ -1,0 +1,235 @@
+namespace aprs_core
+
+// Everything heard so far: stations, objects, messages and the raw log.
+
+pub struct TrailPoint { pub x: f64, pub y: f64 }
+
+pub struct Station {
+    pub name: str
+    pub from: str
+    pub path: str
+    pub has_pos: bool
+    pub lat: f64
+    pub lon: f64
+    /// Web Mercator, 0..1, y down.
+    pub x: f64
+    pub y: f64
+    pub table: u8
+    pub symbol: u8
+    pub course: u64
+    pub speed: f64
+    pub has_alt: bool
+    pub alt_m: f64
+    pub text: str
+    pub status: str
+    pub weather: str
+    pub live: bool
+    pub object: bool
+    /// Monotonic nanoseconds when last heard.
+    pub heard: u64
+    pub packets: u64
+    pub trail: Vec<TrailPoint>
+}
+
+pub struct Chat {
+    pub from: str
+    pub to: str
+    pub text: str
+    pub id: str
+    pub outgoing: bool
+    pub acked: bool
+    pub failed: bool
+    pub tries: u64
+    pub next_ns: u64
+    pub clock: str
+}
+
+pub struct Db {
+    pub stations: Vec<Station>
+    pub index: Map<str, u64>
+    pub chats: Vec<Chat>
+    pub raw: Vec<str>
+    pub lines: u64
+    pub bad: u64
+}
+
+pub const MAX_RAW: u64 = 500
+pub const MAX_TRAIL: u64 = 100
+pub const MAX_CHATS: u64 = 400
+
+pub fn Db.new() -> Db {
+    Db { stations: [], index: Map.new<str, u64>(), chats: [], raw: [], lines: 0, bad: 0 }
+}
+
+pub fn mercator(lat: f64, lon: f64) -> (f64, f64) {
+    let la = std.f64.clamp(lat, -85.0, 85.0) * std.f64.PI / 180.0
+    let (s, c) = std.f64.sin_cos(la)
+    let y = 0.5 - std.f64.ln((1.0 + s) / c) / std.f64.TAU
+    ((lon + 180.0) / 360.0, y)
+}
+
+/// Latitude and longitude of a Web Mercator point.
+pub fn unmercator(x: f64, y: f64) -> (f64, f64) {
+    let lat = std.f64.atan(std.f64.sinh(std.f64.PI * (1.0 - 2.0 * y))) * 180.0 / std.f64.PI
+    (lat, x * 360.0 - 180.0)
+}
+
+/// What the caller may have to answer.
+pub enum Heard {
+    Nothing
+    /// A message for us. Acknowledge `id` to `from` when it is not empty.
+    ForMe { from: str, id: str }
+}
+
+/// Takes in one line. `me` is our callsign, `clock` the time to show on messages.
+pub fn Db.line(mut db: Db, line: str, me: str, now: u64, clock: str) -> Heard {
+    db.lines += 1
+    if db.raw.len() >= MAX_RAW { db.raw.drop_front(MAX_RAW / 4) }
+    db.raw.push(line.clone())
+    let .Some(r) = decode_line(line) else { db.bad += 1; return .Nothing }
+    if r.kind is .Message { return db.message(r, me, clock) }
+    let i = db.slot(r.name)
+    db.stations[i].from = r.from.clone()
+    db.stations[i].path = r.path.clone()
+    db.stations[i].object = r.kind is .Object | .Item
+    db.stations[i].live = r.live
+    db.stations[i].heard = now
+    db.stations[i].packets += 1
+    if !r.weather.is_empty() { db.stations[i].weather = r.weather.clone() }
+    if r.kind is .Status { db.stations[i].status = r.text.clone() }
+    if !r.has_pos { return .Nothing }
+    let (x, y) = mercator(r.lat, r.lon)
+    let moved = !db.stations[i].has_pos || db.stations[i].x != x || db.stations[i].y != y
+    if moved {
+        if db.stations[i].trail.len() >= MAX_TRAIL { db.stations[i].trail.drop_front(1) }
+        db.stations[i].trail.push(TrailPoint { x: x, y: y })
+    }
+    db.stations[i].has_pos = true
+    db.stations[i].lat = r.lat
+    db.stations[i].lon = r.lon
+    db.stations[i].x = x
+    db.stations[i].y = y
+    db.stations[i].table = r.table
+    db.stations[i].symbol = r.symbol
+    db.stations[i].course = r.course
+    db.stations[i].speed = r.speed
+    db.stations[i].has_alt = r.has_alt
+    db.stations[i].alt_m = r.alt_m
+    db.stations[i].text = r.text.clone()
+    .Nothing
+}
+
+/// Number of the station called `name`, which is added when it is new.
+priv fn Db.slot(mut db: Db, name: str) -> u64 {
+    if db.index.lookup(name) is .Some(i) { return i }
+    let i = db.stations.len()
+    db.stations.push(Station {
+        name: name.clone(), from: "", path: "", has_pos: false, lat: 0.0, lon: 0.0, x: 0.0, y: 0.0,
+        table: 47u8, symbol: 46u8, course: 0, speed: -1.0, has_alt: false, alt_m: 0.0, text: "",
+        status: "", weather: "", live: true, object: false, heard: 0, packets: 0, trail: [],
+    })
+    db.index.insert(name.clone(), i)
+    i
+}
+
+priv fn Db.message(mut db: Db, r: Report, me: str, clock: str) -> Heard {
+    let mine = std.text.eq_ignore_ascii_case(r.to, me)
+    let ack = r.text.starts_with("ack")
+    if (ack || r.text.starts_with("rej")) && r.text.len() > 3 && r.text.len() <= 8 {
+        if mine {
+            // Newer programs answer with "ack12}34"; the part before } is our number.
+            for i in 0..db.chats.len() {
+                let c = db.chats[i]
+                let hit = c.outgoing && std.text.eq_ignore_ascii_case(c.to, r.from)
+                    && (r.text.ends_with(c.id) || r.text.contains("k${c.id}}")) && !c.id.is_empty()
+                if hit {
+                    db.chats[i].acked = ack
+                    db.chats[i].failed = !ack
+                }
+            }
+        }
+        return .Nothing
+    }
+    // Telemetry set-up travels as messages; it is of no use to a reader.
+    if r.text.starts_with("PARM.") || r.text.starts_with("UNIT.") || r.text.starts_with("EQNS.")
+        || r.text.starts_with("BITS.") { return .Nothing }
+    let known = db.chats.any { c => c.from == r.from && c.to == r.to && c.text == r.text && c.id == r.msg_id }
+    if !known {
+        db.add_chat(Chat {
+            from: r.from.clone(), to: r.to.clone(), text: r.text.clone(), id: r.msg_id.clone(),
+            outgoing: false, acked: false, failed: false, tries: 0, next_ns: 0, clock: clock.clone(),
+        })
+    }
+    // Repeats are acknowledged again: the sender did not hear us.
+    if mine { .ForMe { from: r.from.clone(), id: r.msg_id.clone() } } else { .Nothing }
+}
+
+pub fn Db.add_chat(mut db: Db, move c: Chat) {
+    if db.chats.len() >= MAX_CHATS { db.chats.drop_front(1) }
+    db.chats.push(move c)
+}
+
+/// Text of a message packet: the addressee is padded to nine characters.
+pub fn message_info(to: str, text: str, id: str) -> str {
+    let out = ":${std.text.ascii_upper_str(to)}"
+    while out.len() < 10 { out.push(" ") }
+    out.push(":")
+    out.push(text)
+    if !id.is_empty() { out.push("{"); out.push(id) }
+    out
+}
+
+/// Text of a position packet that says we can take messages.
+pub fn position_info(lat: f64, lon: f64, table: str, symbol: str, comment: str) -> str {
+    "=${angle_text(lat, 2)}${if lat < 0.0 { "S" } else { "N" }}${table}${angle_text(lon, 3)}${if lon < 0.0 { "W" } else { "E" }}${symbol}${comment}"
+}
+
+priv fn angle_text(v: f64, width: u64) -> str {
+    let h = ((if v < 0.0 { -v } else { v }) * 6000.0).round().to_u64()
+    "${pad(h / 6000, width)}${pad(h % 6000 / 100, 2)}.${pad(h % 100, 2)}"
+}
+
+/// `v` with zeros in front, at least `width` digits.
+pub fn pad(v: u64, width: u64) -> str {
+    let t = "$v"
+    let out = ""
+    for _ in t.len()..(if width > t.len() { width } else { t.len() }) { out.push("0") }
+    out.push(t)
+    out
+}
+
+test "stations collect a trail, and messages are acknowledged once each time heard" {
+    let db = Db.new()
+    let _ = db.line("VU2ABC-9>APRS,TCPIP*:!2836.50N/07712.60E>one", "VU3RAZ", 1, "10:00")
+    let _ = db.line("VU2ABC-9>APRS,TCPIP*:!2836.60N/07712.60E>two", "VU3RAZ", 2, "10:01")
+    let _ = db.line("VU2ABC-9>APRS,TCPIP*:!2836.60N/07712.60E>two", "VU3RAZ", 3, "10:02")
+    let _ = db.line("VU2ABC-9>APRS,TCPIP*:>status", "VU3RAZ", 4, "10:03")
+    assert db.stations.len() == 1 && db.stations[0].trail.len() == 2 && db.stations[0].packets == 4
+    assert db.stations[0].text == "two" && db.stations[0].status == "status" && db.stations[0].heard == 4
+    let a = db.line("VU2ABC>APRS::VU3RAZ   :hello{7", "VU3RAZ", 5, "10:04")
+    assert a is .ForMe { .. }
+    let b = db.line("VU2ABC>APRS::VU3RAZ   :hello{7", "VU3RAZ", 6, "10:05")
+    assert b is .ForMe { .. } && db.chats.len() == 1
+}
+
+test "our messages are marked when the answer comes" {
+    let db = Db.new()
+    db.add_chat(Chat { from: "VU3RAZ", to: "VU2ABC", text: "hi", id: "12", outgoing: true, acked: false, failed: false, tries: 1, next_ns: 0, clock: "" })
+    let _ = db.line("VU2ABC>APRS::VU3RAZ   :ack13", "VU3RAZ", 5, "")
+    assert !db.chats[0].acked
+    let _ = db.line("VU2ABC>APRS::VU3RAZ   :ack12", "VU3RAZ", 5, "")
+    assert db.chats[0].acked && db.chats.len() == 1
+}
+
+test "packets we send can be read back" {
+    let line = "VU3RAZ>APZBLD,TCPIP*:${position_info(-30.2, 76.355, "/", "-", "test")}"
+    let .Some(r) = decode_line(line) else { assert false; return }
+    assert r.lat < -30.1999 && r.lat > -30.2001 && r.lon > 76.3549 && r.lon < 76.3551 && r.text == "test"
+    assert message_info("vu2abc", "hi", "1") == ":VU2ABC   :hi{1"
+}
+
+test "mercator there and back" {
+    let (x, y) = mercator(30.2, 76.35)
+    let (lat, lon) = unmercator(x, y)
+    assert lat > 30.1999 && lat < 30.2001 && lon > 76.3499 && lon < 76.3501
+}

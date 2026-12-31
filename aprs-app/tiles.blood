@@ -1,0 +1,277 @@
+namespace aprs_app
+
+// Street map: OpenStreetMap pictures of 256 by 256 points ("tiles"), fetched when they come into
+// view, kept on disk, and put together here into one picture of the visible map.
+//
+// The rules of the tile server ask for a program name, for keeping what was fetched, and not to
+// fetch ahead; see operations.osmfoundation.org/policies/tiles
+
+@derive(Copy, Eq)
+pub struct TileId { z: u64, x: u64, y: u64 }
+
+pub struct Tile { id: TileId, rgba: Vec<u8>, used: u64 }
+
+pub enum TileJob {
+    /// What is in view now and not loaded; replaces the list before it.
+    Want { list: Vec<TileId> }
+    Quit
+}
+
+pub enum TileNews {
+    Got { id: TileId, rgba: Vec<u8> }
+    /// The server could not be reached, or can be again.
+    Net { ok: bool }
+}
+
+/// From this zoom level on the street map is shown; the offline map serves above it.
+pub const STREET_ZOOM: f64 = 6.5
+pub const MAX_TILE_ZOOM: f64 = 19.0
+const KEEP_TILES: u64 = 220
+const TILE_BYTES: u64 = 262144
+/// Tiles on disk are fetched again after 30 days.
+const OLD_NS: i64 = 2592000000000000
+const BATCH: u64 = 6
+
+fn tile_level(z: f64) -> u64 { std.f64.clamp(z.round(), 0.0, MAX_TILE_ZOOM).to_u64() }
+
+/// The tiles that cover a view, those in the middle first.
+pub fn tiles_in_view(cx: f64, cy: f64, z: f64, w: f64, h: f64) -> Vec<TileId> {
+    let level = tile_level(z)
+    let count = std.f64.exp2(level.to_f64())
+    let k = zoom_scale(z)
+    let x0 = std.f64.clamp(std.f64.floor((cx - w / 2.0 / k) * count), 0.0, count - 1.0).to_u64()
+    let x1 = std.f64.clamp(std.f64.floor((cx + w / 2.0 / k) * count), 0.0, count - 1.0).to_u64()
+    let y0 = std.f64.clamp(std.f64.floor((cy - h / 2.0 / k) * count), 0.0, count - 1.0).to_u64()
+    let y1 = std.f64.clamp(std.f64.floor((cy + h / 2.0 / k) * count), 0.0, count - 1.0).to_u64()
+    let out: Vec<TileId> = []
+    for y in y0..y1 + 1 { for x in x0..x1 + 1 { if out.len() < 200 { out.push(TileId { z: level, x: x, y: y }) } } }
+    let mx = cx * count - 0.5
+    let my = cy * count - 0.5
+    out.sort_by { p, q =>
+        let a = std.f64.hypot(p.x.to_f64() - mx, p.y.to_f64() - my)
+        let b = std.f64.hypot(q.x.to_f64() - mx, q.y.to_f64() - my)
+        (a * 1000.0).to_u64().cmp((b * 1000.0).to_u64())
+    }
+    out
+}
+
+pub struct Streets {
+    tiles: Vec<Tile>
+    /// Tiles asked for and not yet here.
+    missing: Vec<TileId>
+    stamp: u64
+    /// The picture must be made again.
+    stale: bool
+    offline: bool
+    /// Nothing to show here yet; the offline map serves.
+    bare: bool
+}
+
+pub fn Streets.new() -> Streets { Streets { tiles: [], missing: [], stamp: 0, stale: false, offline: false, bare: true } }
+
+fn Streets.find(s: Streets, id: TileId) -> Option<u64> {
+    for i in 0..s.tiles.len() { if s.tiles[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Works out what is missing for a view. True when the list changed and must be asked for.
+pub fn Streets.look(mut s: Streets, view: Vec<TileId>) -> bool {
+    s.stamp += 1
+    s.stale = true
+    let list: Vec<TileId> = []
+    for id in view {
+        if s.find(id) is .Some(i) { s.tiles[i].used = s.stamp } else { list.push(id) }
+    }
+    if list == s.missing { return false }
+    s.missing = list
+    true
+}
+
+pub fn Streets.add(mut s: Streets, id: TileId, move rgba: Vec<u8>) {
+    if rgba.len() != TILE_BYTES { return }
+    let left: Vec<TileId> = []
+    for m in s.missing { if m != id { left.push(m) } }
+    s.missing = left
+    s.stale = true
+    if s.find(id) is .Some(i) { s.tiles[i].rgba = move rgba; return }
+    if s.tiles.len() >= KEEP_TILES {
+        let oldest = 0u64
+        for i in 1..s.tiles.len() { if s.tiles[i].used < s.tiles[oldest].used { oldest = i } }
+        let _ = try s.tiles.remove(oldest)
+    }
+    s.tiles.push(Tile { id: id, rgba: move rgba, used: s.stamp })
+}
+
+/// Paints the view, `w` by `h` points. Places still missing show coarser tiles, or plain ground.
+pub fn Streets.paint(mut s: Streets, cx: f64, cy: f64, z: f64, w: u64, h: u64) -> buf<u8> {
+    let out = std.buf.filled<u8>(w * h * 4, 236u8)
+    s.bare = true
+    let level = tile_level(z)
+    let k = zoom_scale(z)
+    // The corner on a whole point keeps the lettering sharp.
+    let left = (cx * k - w.to_f64() / 2.0).round()
+    let top = (cy * k - h.to_f64() / 2.0).round()
+    let first = if s.missing.is_empty() { level } else if level < 5 { 0 } else { level - 5 }
+    for l in first..level + 1 {
+        let size = k / std.f64.exp2(l.to_f64())
+        for t in s.tiles {
+            if t.id.z != l { continue }
+            let x0 = (t.id.x.to_f64() * size - left).round().to_i64()
+            let y0 = (t.id.y.to_f64() * size - top).round().to_i64()
+            let x1 = ((t.id.x + 1).to_f64() * size - left).round().to_i64()
+            let y1 = ((t.id.y + 1).to_f64() * size - top).round().to_i64()
+            if x1 > 0 && y1 > 0 && x0 < w.to_i64() && y0 < h.to_i64() && x1 > x0 && y1 > y0 {
+                s.bare = false
+                blit(mut out, w, h, t.rgba, x0, y0, x1, y1)
+            }
+        }
+    }
+    out
+}
+
+/// Copies a tile to the rectangle from (x0, y0) to (x1, y1), as far as that lies in the picture.
+fn blit(mut out: buf<u8>, w: u64, h: u64, t: [u8], x0: i64, y0: i64, x1: i64, y1: i64) {
+    let from_x = (if x0 < 0 { 0i64 } else { x0 }).to_u64()
+    let from_y = (if y0 < 0 { 0i64 } else { y0 }).to_u64()
+    let to_x = if x1.to_u64() < w { x1.to_u64() } else { w }
+    let to_y = if y1.to_u64() < h { y1.to_u64() } else { h }
+    let tall = (y1 - y0).to_u64()
+    let wide = (x1 - x0).to_u64()
+    let skip_x = (from_x.to_i64() - x0).to_u64()
+    for y in from_y..to_y {
+        let row = (y.to_i64() - y0).to_u64() * 256 / tall
+        let at = (y * w + from_x) * 4
+        if wide == 256 {
+            std.buf.copy_from_slice<u8>(mut out, at, t, (row * 256 + skip_x) * 4, (to_x - from_x) * 4)
+            continue
+        }
+        for x in 0..to_x - from_x {
+            let col = (x + skip_x) * 256 / wide
+            std.buf.copy_from_slice<u8>(mut out, at + x * 4, t, (row * 256 + col) * 4, 4)
+        }
+    }
+}
+
+// ---- the task that fetches ----
+
+fn tile_path(dir: str, id: TileId) -> str { "${dir}/${id.z}/${id.x}/${id.y}.png" }
+
+fn unpack(png: [u8]) -> Option<Vec<u8>> {
+    if png.len() < 60 || png.len() > 2000000 { return .None }
+    let r = try image.decode(png, image.Caps {})
+    match move r {
+        .Ok(p) => if p.w == 256u32 && p.h == 256u32 && p.pixels.len() == TILE_BYTES { .Some(p.pixels.clone()) } else { .None }
+        .Err(_) => .None
+    }
+}
+
+/// Fetches tiles into the store with curl, two at a time over one connection. True when any came.
+fn fetch(dir: str, ids: Vec<TileId>) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let c = std.sys.command("curl")
+    let args: Vec<str> = ["-q", "-s", "--fail", "--connect-timeout", "5", "--max-time", "12", "--parallel", "--parallel-max", "2", "-A", "Meghdoot/1.0 (APRS client for Linux)"]
+    for id in ids {
+        let _ = try std.sys.Fs.make_dir_all("${dir}/${id.z}/${id.x}")
+        args.push("-o")
+        args.push("${tile_path(dir, id)}.part")
+        args.push("https://tile.openstreetmap.org/${id.z}/${id.x}/${id.y}.png")
+    }
+    c.args = args
+    let _ = try std.sys.Process.run_status(c)
+    let any = false
+    for id in ids {
+        let part = "${tile_path(dir, id)}.part"
+        let png: Vec<u8> = std.sys.Fs.read(part) ?? []
+        if png.is_empty() { continue }
+        // Half a picture, or a page with an error, must not stay in the store.
+        if unpack(png) is .Some(_) {
+            any = true
+            let _ = try std.sys.Fs.rename(part, tile_path(dir, id))
+        } else { let _ = try std.sys.Fs.remove(part) }
+    }
+    any
+}
+
+pub fn tile_task(dir: str, jobs: std.sync.Channel<TileJob>, out: std.sync.Channel<TileNews>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let todo: Vec<TileId> = []
+    let hold = 0u64
+    loop {
+        // The latest list counts; anything older is out of view.
+        let wait = if todo.is_empty() || std.sys.Clock.now() < hold { 200000000u64 } else { 1000000u64 }
+        let fresh = false
+        let quiet = false
+        while !quiet {
+            let got = jobs.recv_timeout(if fresh { 0 } else { wait })
+            match got {
+                .Ok(j) => match j {
+                    .Want { list } => { todo = list.clone(); fresh = true }
+                    .Quit => return
+                }
+                .Err(.Closed) => return
+                .Err(.Timeout) => { quiet = true }
+            }
+        }
+        if fresh {
+            // From disk first, which takes a moment only.
+            let rest: Vec<TileId> = []
+            let now = std.sys.Clock.wall()
+            for id in todo {
+                let path = tile_path(dir, id)
+                let png: Vec<u8> = std.sys.Fs.read(path) ?? []
+                let good = false
+                if unpack(png) is .Some(rgba) {
+                    good = true
+                    let _ = out.send(TileNews.Got { id: id, rgba: rgba })
+                    let st = try std.sys.Fs.stat(path)
+                    if move st is .Ok(s) { good = now.ns - s.modified.ns < OLD_NS }
+                }
+                if !good { rest.push(id) }
+            }
+            todo = rest
+        }
+        if todo.is_empty() || std.sys.Clock.now() < hold { continue }
+        let batch: Vec<TileId> = []
+        while batch.len() < BATCH && batch.len() < todo.len() { batch.push(todo[batch.len()]) }
+        let any = fetch(dir, batch)
+        let _ = out.send(TileNews.Net { ok: any })
+        if !any {
+            // Leave the server alone for a while, then try the same again.
+            hold = std.sys.Clock.now() + 15000000000
+            continue
+        }
+        for id in batch {
+            let png: Vec<u8> = std.sys.Fs.read(tile_path(dir, id)) ?? []
+            if unpack(png) is .Some(rgba) { let _ = out.send(TileNews.Got { id: id, rgba: rgba }) }
+        }
+        todo.drop_front(batch.len())
+    }
+}
+
+test "tiles that cover a view" {
+    let (x, y) = aprs_core.mercator(28.6, 77.2)
+    let v = tiles_in_view(x, y, 10.0, 930.0, 748.0)
+    // New Delhi is in tile 731/427 of level 10; the middle comes first.
+    assert v[0] == TileId { z: 10, x: 731, y: 427 }
+    assert v.len() >= 16 && v.len() <= 25
+    // Corners of the world stay inside it.
+    assert tiles_in_view(0.0, 0.0, 7.0, 2000.0, 1500.0).all { t => t.x < 128 && t.y < 128 }
+    assert tiles_in_view(1.0, 1.0, 19.0, 2000.0, 1500.0).all { t => t.x < 524288 && t.y < 524288 }
+}
+
+test "tiles land in the right place" {
+    let s = Streets.new()
+    let id = TileId { z: 1, x: 1, y: 1 }
+    assert s.look([id]) && !s.look([id]) && s.missing.len() == 1
+    s.add(id, Vec.filled<u8>(TILE_BYTES, 7u8))
+    assert s.missing.is_empty()
+    // The middle of the world is the corner where this tile starts.
+    assert s.bare
+    let p = s.paint(0.5, 0.5, 1.0, 100, 60)
+    assert p[0] == 236u8 && p[(30 * 100 + 50) * 4] == 7u8 && p[(30 * 100 + 49) * 4] == 236u8 && p[(29 * 100 + 50) * 4] == 236u8
+    assert !s.bare
+    // Two levels further in, the coarse tile fills the gap until the fine one is there.
+    let _ = s.look([TileId { z: 3, x: 5, y: 5 }])
+    let q = s.paint(0.7, 0.7, 3.0, 100, 60)
+    assert q[0] == 7u8 && q[100 * 60 * 4 - 1] == 7u8
+    for i in 0..300u64 { s.add(TileId { z: 9, x: i, y: 0 }, Vec.filled<u8>(TILE_BYTES, 1u8)) }
+    assert s.tiles.len() == KEEP_TILES
+}

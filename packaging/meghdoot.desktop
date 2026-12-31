@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Meghdoot
+Comment=APRS client and iGate
+Exec=meghdoot
+Icon=meghdoot
+Categories=Network;HamRadio;
