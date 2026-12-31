@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 env:
-  VERSION: "1.0"
+  VERSION: "1.1"
   BLOOD: "0.0.28"
   BLOOD_CPU: x86-64
 jobs:
@@ -39,11 +39,14 @@ jobs:
       - name: Package
         run: |
           choco install nsis -y --no-progress | Select-Object -Last 2
+          # A fresh Windows does not have this one. Microsoft allows passing it on with a program.
+          $vc = Get-ChildItem "$env:ProgramFiles\Microsoft Visual Studio\2022\*\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT\vcruntime140.dll" | Select-Object -Last 1
+          Copy-Item $vc.FullName . -ErrorAction Stop
           mkdir dist | Out-Null
           & "${env:ProgramFiles(x86)}\NSIS\makensis.exe" /V2 "/DVERSION=$env:VERSION" packaging\meghdoot.nsi
           if ($LASTEXITCODE) { exit 1 }
           $p = "Meghdoot-$env:VERSION"; mkdir "$p\data" | Out-Null
-          Copy-Item meghdoot.exe, README.md, LICENSE, packaging\licenses\blood-MIT.txt $p
+          Copy-Item meghdoot.exe, vcruntime140.dll, README.md, LICENSE, packaging\licenses\blood-MIT.txt $p
           Copy-Item data\* "$p\data"
           Compress-Archive $p "dist\Meghdoot-$env:VERSION-windows-x64.zip"
           Get-ChildItem dist

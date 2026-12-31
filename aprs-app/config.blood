@@ -70,6 +70,10 @@ pub struct Settings {
     beam: str
     /// Send the lines above along with our position.
     tell: bool
+    /// Send our position by itself while the GPS moves.
+    track: bool
+    /// Seconds between such reports on radio, at least.
+    air_every: str
     /// iGate: from the air to the internet, and messages the other way.
     gate_net: bool
     gate_air: bool
@@ -80,7 +84,7 @@ pub struct Settings {
 
 pub fn Settings.default() -> Settings {
     Settings { call: "", lat: "", lon: "", symbol: "/-", comment: "Meghdoot",
-        operator: "", town: "", radio: "", antenna: "", watts: "", height: "", gain: "", beam: "", tell: false, gate_net: false, gate_air: false, streets: true, ifaces: [Iface.new(0, .Internet)] }
+        operator: "", town: "", radio: "", antenna: "", watts: "", height: "", gain: "", beam: "", tell: false, track: false, air_every: "30", gate_net: false, gate_air: false, streets: true, ifaces: [Iface.new(0, .Internet)] }
 }
 
 pub fn Settings.parse(text: str) -> Settings {
@@ -102,6 +106,8 @@ pub fn Settings.parse(text: str) -> Settings {
         else if k == "height" { s.height = v }
         else if k == "gain" { s.gain = v }
         else if k == "beam" { s.beam = v }
+        else if k == "track" { s.track = v == "yes" }
+        else if k == "air_every" { s.air_every = v }
         else if k == "tell" { s.tell = v == "yes" }
         else if k == "streets" { s.streets = v == "yes" }
         // The first version knew one internet connection only.
@@ -126,7 +132,7 @@ fn yes(v: bool) -> str { if v { "yes" } else { "no" } }
 fn plain(v: str) -> str { v.trim().replace("|", "") }
 
 pub fn Settings.to_text(s: Settings) -> str {
-    let out = "call=${s.call}\nlat=${s.lat}\nlon=${s.lon}\nsymbol=${s.symbol}\ncomment=${s.comment}\noperator=${s.operator}\ntown=${s.town}\nradio=${s.radio}\nantenna=${s.antenna}\nwatts=${s.watts}\nheight=${s.height}\ngain=${s.gain}\nbeam=${s.beam}\ntell=${yes(s.tell)}\ngate_net=${yes(s.gate_net)}\ngate_air=${yes(s.gate_air)}\nstreets=${yes(s.streets)}\n"
+    let out = "call=${s.call}\nlat=${s.lat}\nlon=${s.lon}\nsymbol=${s.symbol}\ncomment=${s.comment}\noperator=${s.operator}\ntown=${s.town}\nradio=${s.radio}\nantenna=${s.antenna}\nwatts=${s.watts}\nheight=${s.height}\ngain=${s.gain}\nbeam=${s.beam}\ntell=${yes(s.tell)}\ntrack=${yes(s.track)}\nair_every=${s.air_every}\ngate_net=${yes(s.gate_net)}\ngate_air=${yes(s.gate_air)}\nstreets=${yes(s.streets)}\n"
     for f in s.ifaces {
         out.push("iface=${f.proto.word()}|${plain(f.host)}|${plain(f.port)}|${plain(f.chan)}|${yes(f.send)}|${yes(f.on)}|${plain(f.extra)}\n")
     }
@@ -149,9 +155,20 @@ pub fn Settings.phg(s: Settings) -> str {
     aprs_core.phg_code(w, h, number(s.gain) ?? 0.0, number(s.beam)) ?? ""
 }
 
+/// Our symbol, table and code; a house when what was typed is no symbol.
+pub fn Settings.sign(s: Settings) -> str {
+    if s.symbol.len() == 2 && s.symbol.byte(0) < 128u8 { s.symbol.clone() } else { "/-" }
+}
+
 /// The status packet about our equipment; empty when nothing is filled in.
 pub fn Settings.about(s: Settings) -> str {
     aprs_core.status_info([s.operator.clone(), s.town.clone(), s.radio.clone(), s.antenna.clone()])
+}
+
+/// Seconds between reports on radio while moving. The channel is shared, so not less than 10.
+pub fn Settings.air_gap(s: Settings) -> u64 {
+    let v = number(s.air_every) ?? 30.0
+    std.f64.clamp(v, 10.0, 3600.0).to_u64()
 }
 
 /// The position comment without weather: at most 43 characters with the PHG.
@@ -184,6 +201,9 @@ test "station details" {
     let t = Settings.parse(s.to_text())
     assert t.tell && t.remark() == "PHG9220hi" && t.about() == ">IC-7300, Dipole"
     t.tell = false
+    assert !t.track && t.air_gap() == 30
+    t.air_every = "1"
+    assert t.air_gap() == 10
     assert t.remark() == "hi"
     for x in ["", "-", ".", "abc", "1.2.3"] { t.watts = x.clone(); let _ = t.phg() }
     assert number("-") is .None && number("5W") is .Some(_)

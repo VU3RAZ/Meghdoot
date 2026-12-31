@@ -1,6 +1,6 @@
 Package {
     name: "aprs_app"
-    version: "1.0.0"
+    version: "1.1.0"
     entry: "aprs_app.main"
     // Serial ports are opened with calls the standard library keeps in std.os.Libc, which counts as foreign code.
     // native/host.c has the COM ports and other things for Windows.

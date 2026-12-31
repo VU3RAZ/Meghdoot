@@ -284,6 +284,14 @@ fn setup(a: App, mut v: ui.View<Msg>) {
         }
         labelled(mut v, "sym", "My symbol, two characters", a.set.symbol, .Symbol)
         labelled(mut v, "com", "Position comment", a.set.comment, .Comment)
+        say_text(mut v, "trk", "On the move", c_accent(), 1.0)
+        button(mut v, "track", if a.set.track { "Send position while moving: yes" } else { "Send position while moving: no" }, a.set.track, .ToggleTrack)
+        small(mut v, "trk1", "Every 30 s when walking, 10 s from 15 km/h,", c_muted())
+        small(mut v, "trk2", "5 s from 40 km/h, 1 s from 80 km/h. Needs a GPS.", c_muted())
+        if a.fix.ok && a.now < a.fix_at + 5000000000 {
+            small(mut v, "trk3", if a.motion.moving { "Moving, ${a.fix.kmh.round().to_u64()} km/h, every ${aprs_core.report_every(a.fix.kmh)} s, ${a.reports} sent" } else { "Standing still, ${a.reports} sent" }, c_teal())
+        } else { small(mut v, "trk3", "No GPS position", c_faint()) }
+        labelled(mut v, "air", "On radio, seconds between reports (10 or more)", a.set.air_every, .AirEvery)
         say_text(mut v, "about", "My station", c_accent(), 1.0)
         labelled(mut v, "op", "Operator name", a.set.operator, .Operator)
         labelled(mut v, "town", "Town (QTH)", a.set.town, .Town)
@@ -305,6 +313,7 @@ fn setup(a: App, mut v: ui.View<Msg>) {
 
 fn map_view(a: App, mut v: ui.View<Msg>, w: f32, h: f32) {
     if w < 50.0 || h < 50.0 { return }
+    if !v.is_probe { a.seen.store(w.to_u64() * 65536 + h.to_u64(), .Relaxed) }
     let st = v.style(ui.Style { bg: .Some(c_map()), clip_children: true })
     let size = ui.Size { w: w, h: h }
     // The library also runs `draw` just to find out what an event hits; pictures play no part in that.

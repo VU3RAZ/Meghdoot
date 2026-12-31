@@ -10,7 +10,7 @@ pub const FOOT: f32 = 26.0
 pub enum Tab { Stations, Messages, Raw, Ports, Setup }
 
 @derive(Copy, Eq)
-pub enum Field { Search, Call, Lat, Lon, Symbol, Comment, Operator, Town, Radio, Antenna, Watts, Height, Gain, Beam, To, Text, Host, Port, Chan, Extra }
+pub enum Field { Search, Call, Lat, Lon, Symbol, Comment, Operator, Town, Radio, Antenna, Watts, Height, Gain, Beam, AirEvery, To, Text, Host, Port, Chan, Extra }
 
 @derive(Eq)
 pub enum Msg {
@@ -35,6 +35,7 @@ pub enum Msg {
     ToggleTrails
     ToggleStreets
     ToggleTell
+    ToggleTrack
     ToggleMine
     Save
     HomeHere
@@ -70,6 +71,10 @@ pub struct App {
     ports: Vec<str>
     looked: bool
     fix: aprs_core.Fix
+    motion: aprs_core.Motion
+    /// Reports sent while moving, and when the last one went out on radio.
+    reports: u64
+    air_at: u64
     fix_at: u64
     weather: str
     weather_at: u64
@@ -83,6 +88,8 @@ pub struct App {
     /// Size of the map in points, as last seen.
     vw: f32
     vh: f32
+    /// Map size as last drawn, width * 65536 + height; `draw` can only read the rest.
+    seen: std.sync.Atomic<u64>
     streets: Streets
     /// List of missing tiles to hand to the tile task.
     ask: bool
@@ -122,8 +129,8 @@ pub fn App.new(move set: Settings, move map: MapData, move icons: Icons) -> App 
     let a = App {
         set: move set, db: aprs_core.Db.new(), map: move map, icons: move icons, tab: .Stations,
         states: states, gate: aprs_core.Gate.new(), editing: SLOTS, ports: [], looked: false,
-        fix: aprs_core.Fix { ok: false, lat: 0.0, lon: 0.0, has_alt: false, alt_m: 0.0, sats: 0 }, fix_at: 0, weather: "", weather_at: 0,
-        note: "", now: 0, clock: "", cx: 0.0, cy: 0.0, z: 5.0, vw: 1280.0 - SIDE, vh: 800.0 - HEAD, streets: Streets.new(), ask: false,
+        fix: aprs_core.Fix { ok: false, lat: 0.0, lon: 0.0, has_alt: false, alt_m: 0.0, sats: 0, has_speed: false, kmh: 0.0, course: 0.0, hdop: 0.0 }, motion: aprs_core.Motion.new(), reports: 0, air_at: 0, fix_at: 0, weather: "", weather_at: 0,
+        note: "", now: 0, clock: "", cx: 0.0, cy: 0.0, z: 5.0, vw: 1280.0 - SIDE, vh: 800.0 - HEAD, seen: std.sync.Atomic.new(0u64), streets: Streets.new(), ask: false,
         sheets: [ui.ImageId.none(), ui.ImageId.none()], front: 0, sheet_w: 0.0, sheet_h: 0.0, wheel_at: 0, segs: [], marks: [],
         held: false, moved: false, px: 0.0, py: 0.0, hover: "", picked: "", follow: false, labels: true,
         trails: true, mine: true, search: "", to: "", text: "", next_id: 1, order: [], shown: 0,
@@ -189,6 +196,11 @@ fn App.refresh(mut a: App, host: u64, jobs: std.sync.Channel<TileJob>, news: std
             }
             .Err(_) => break
         }
+    }
+    let seen = a.seen.load(.Relaxed)
+    if seen != 0 {
+        let (w, h) = ((seen / 65536).to_f32(), (seen % 65536).to_f32())
+        if (w - a.vw).abs() >= 1.0 || (h - a.vh).abs() >= 1.0 { a.vw = w; a.vh = h; a.look() }
     }
     if a.ask {
         a.ask = false
@@ -294,6 +306,28 @@ fn App.transmit(a: App, info: str, links: Vec<std.sync.Channel<Cmd>>) {
     for i in 0..a.set.ifaces.len() { if a.can_send(i) { a.send_on(i, info, links) } }
 }
 
+/// Sends our position from the GPS while moving, and once more after stopping.
+fn App.report(mut a: App, due: aprs_core.Due, links: Vec<std.sync.Channel<Cmd>>) {
+    if due is .No { return }
+    let t = a.set.sign()
+    let alt: Option<f64> = if a.fix.has_alt { .Some(a.fix.alt_m) } else { .None }
+    let head = aprs_core.course_speed(a.fix.course, if due is .Stopped { 0.0 } else { a.fix.kmh }, alt)
+    let info = aprs_core.position_info(a.fix.lat, a.fix.lon, t[0..1], t[1..2], "${head}${aprs_core.tidy(a.set.comment, 43 - head.len())}")
+    // Radio is slow and shared: fewer reports there, but always the last one.
+    let air = due is .Stopped || a.air_at == 0 || a.now + 400000000 >= a.air_at + a.set.air_gap() * SECOND
+    let any = false
+    for i in 0..a.set.ifaces.len() {
+        if !a.can_send(i) { continue }
+        if a.set.ifaces[i].proto.radio() {
+            if !air { continue }
+            a.air_at = a.now
+        }
+        a.send_on(i, info, links)
+        any = true
+    }
+    if any { a.reports += 1 }
+}
+
 fn App.start(mut a: App, i: u64, links: Vec<std.sync.Channel<Cmd>>) {
     if a.call().len() < 3 { a.tab = .Setup; a.note = "Enter your callsign first"; return }
     let f = a.set.ifaces[i]
@@ -364,6 +398,7 @@ fn App.edit(mut a: App, field: Field, text: str) {
         .Height => a.set.height = t
         .Gain => a.set.gain = t
         .Beam => a.set.beam = t
+        .AirEvery => a.set.air_every = t
         .To => a.to = t
         .Text => a.text = t
         _ => {
@@ -435,9 +470,13 @@ fn App.tick(mut a: App, links: Vec<std.sync.Channel<Cmd>>, events: std.sync.Chan
                 .Link { slot, up, ready, text } => { a.states[slot].up = up; a.states[slot].ready = ready; a.states[slot].text = text }
                 .Place { fix } => {
                     // RMC sentences have no altitude; keep the last one.
-                    if !fix.has_alt { fix.has_alt = a.fix.has_alt; fix.alt_m = a.fix.alt_m; fix.sats = a.fix.sats }
+                    if !fix.has_alt { fix.has_alt = a.fix.has_alt; fix.alt_m = a.fix.alt_m; fix.sats = a.fix.sats; fix.hdop = a.fix.hdop }
+                    if !fix.has_speed { fix.kmh = a.fix.kmh; fix.course = a.fix.course }
+                    let hdop = if fix.hdop > 0.0 { fix.hdop } else { 2.0 }
+                    let due = if fix.ok && fix.has_speed { a.motion.feed(fix.lat, fix.lon, fix.kmh, fix.course, hdop, a.now) } else { aprs_core.Due.No }
                     a.fix = fix
                     a.fix_at = a.now
+                    if a.set.track { a.report(due, links) }
                 }
                 .Weather { text } => { a.weather = text; a.weather_at = a.now }
                 .Line { slot, line } => {
@@ -521,6 +560,7 @@ fn App.update(mut a: App, move msg: Msg, links: Vec<std.sync.Channel<Cmd>>, even
         .Edit { field, text } => a.edit(field, text)
         .ToggleLabels => a.labels = !a.labels
         .ToggleTrails => a.trails = !a.trails
+        .ToggleTrack => { a.set.track = !a.set.track }
         .ToggleTell => a.set.tell = !a.set.tell
         .ToggleStreets => { a.set.streets = !a.set.streets; a.look() }
         .ToggleMine => a.mine = !a.mine
@@ -544,7 +584,7 @@ fn App.update(mut a: App, move msg: Msg, links: Vec<std.sync.Channel<Cmd>>, even
                     .Some((lat, lon)) => {
                         // A fresh weather report goes out with the weather station symbol.
                         let wx = !a.weather.is_empty() && a.now < a.weather_at + 300 * SECOND
-                        let t = if wx { "/_" } else if a.set.symbol.len() == 2 && a.set.symbol.byte(0) < 128u8 { a.set.symbol.clone() } else { "/-" }
+                        let t = if wx { "/_" } else { a.set.sign() }
                         let info = aprs_core.position_info(lat, lon, t[0..1], t[1..2], if wx { "${a.weather}${a.set.comment}" } else { a.set.remark() })
                         a.transmit(info, links)
                         a.note = "Position sent"
@@ -585,7 +625,7 @@ fn App.update(mut a: App, move msg: Msg, links: Vec<std.sync.Channel<Cmd>>, even
             a.held = false
         }
         .Hover { x, y, w, h } => {
-            if w != a.vw || h != a.vh { a.vw = w; a.vh = h; a.look() }
+            if (w - a.vw).abs() >= 1.0 || (h - a.vh).abs() >= 1.0 { a.vw = w; a.vh = h; a.look() }
             let k = zoom_scale(a.z)
             let (lat, lon) = aprs_core.unmercator(a.cx + (x - w / 2.0).to_f64() / k, a.cy + (y - h / 2.0).to_f64() / k)
             a.hover = "${degrees(lat)}, ${degrees(lon)}"

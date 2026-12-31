@@ -1,15 +1,18 @@
 # Meghdoot
 
-An APRS client and iGate for Linux by VU3RAZ, written in Blood. The name is the "cloud messenger" of Kalidasa's poem. Xastir is the model for its features.
+An APRS client and iGate for Linux and Windows by VU3RAZ, written in Blood. The name is the "cloud messenger" of Kalidasa's poem. Xastir is the model for its features.
 
 ![Meghdoot showing the street map around Delhi; map © OpenStreetMap contributors](docs/screenshot.png)
 
 ## Install
 
-Needs a 64-bit Intel/AMD Linux desktop with glibc 2.38 or newer (Ubuntu 24.04, Debian 13 or later). From the
+**Windows** 10 or 11, 64-bit Intel/AMD: run `Meghdoot-1.1-windows-x64-setup.exe` (no administrator rights needed), or
+unpack the `.zip`. The installer is not signed, so Windows may warn about an unknown publisher.
+
+**Linux:** needs a 64-bit Intel/AMD desktop with glibc 2.38 or newer (Ubuntu 24.04, Debian 13 or later). From the
 [releases page](https://github.com/VU3RAZ/Meghdoot/releases):
 
-- Debian, Ubuntu, Mint: `sudo apt install ./meghdoot_1.0_amd64.deb`, then start Meghdoot from the menu.
+- Debian, Ubuntu, Mint: `sudo apt install ./meghdoot_1.1_amd64.deb`, then start Meghdoot from the menu.
 - Others: unpack the `.tar.gz` and start `./run.sh`. `curl` must be installed for the street map.
 
 First enter your callsign under Setup, then switch on what you need under Ports. You need an amateur radio licence to send.
@@ -29,13 +32,13 @@ Needs [Blood](https://github.com/anomalyco/blood) 0.0.28, clang, bubblewrap, cur
 - `aprs-app/` one task per interface (`net`), street map (`tiles`), map file (`mapdata`), settings (`config`), state (`main`), window (`draw`).
 - `tools/` makes `data/world.amap` and `data/symbols.bin`.
 - `.sysroot/` window library headers and wgpu-native v29.0.1.1, used by `build.sh` and `run.sh`.
-- Settings are in `~/.config/meghdoot.conf`. `MEGHDOOT_CONFIG` names another file.
+- Settings are in `~/.config/meghdoot.conf`, on Windows in `%APPDATA%\Meghdoot`. `MEGHDOOT_CONFIG` names another file.
 
 Close it with the X in the title bar, the Quit button or Ctrl+Q.
 
 ## Interfaces (Ports tab, up to 8)
 
-Every kind takes a host name, or a serial port when the address starts with `/`.
+Every kind takes a host name, or a serial port when the address starts with `/` or is a COM port such as `COM3`.
 
 | Kind | Use |
 |---|---|
@@ -70,6 +73,17 @@ GNU General Public License, version 2: see `LICENSE`. wgpu-native and the Blood 
 Power, antenna height, gain and beam go out as the standard PHG code in front of the position comment; name, town, radio
 and antenna as a status packet. Only when "Send station details" is on; the tab shows the exact text.
 
+## On the move (Setup tab)
+
+With "Send position while moving" on, the GPS position goes out by itself with course, speed and height: every 30 s when
+walking, 10 s from 15 km/h, 5 s from 40 km/h and 1 s from 80 km/h, and once more after stopping. Moving means a steady
+real speed and at least 30 m from the resting place, so the wander of a GPS at rest sends nothing. A radio channel is
+slow and shared: there the reports are at least 30 s apart, adjustable down to 10.
+
+## Windows build
+
+`.github/workflows/windows.yml` builds, tests and tries the installer. COM ports have not been tested with real devices.
+
 ## Not done yet
-Sending objects, periodic position reports, digipeating, weather alerts, logging to file, Windows build.
+Sending objects, periodic position reports at rest, digipeating, weather alerts, logging to file.
 Xastir interfaces left out: Linux kernel AX.25, SQL databases, other makes of weather station, TNC with a GPS on the same port.

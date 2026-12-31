@@ -10,6 +10,12 @@ pub struct Fix {
     pub has_alt: bool
     pub alt_m: f64
     pub sats: u64
+    /// RMC sentences only.
+    pub has_speed: bool
+    pub kmh: f64
+    pub course: f64
+    /// GGA sentences only; 0 when not known.
+    pub hdop: f64
 }
 
 priv fn field(s: [u8], n: u64) -> str {
@@ -53,7 +59,7 @@ priv fn nmea_angle(v: str, half: str, top: f64) -> Option<f64> {
 pub fn nmea(line: [u8]) -> Option<Fix> {
     if !nmea_sum_ok(line) || find(line, 0, 44u8) != 6 { return .None }
     let kind = cut(line, 3, 6)
-    let none = Fix { ok: false, lat: 0.0, lon: 0.0, has_alt: false, alt_m: 0.0, sats: 0 }
+    let none = Fix { ok: false, lat: 0.0, lon: 0.0, has_alt: false, alt_m: 0.0, sats: 0, has_speed: false, kmh: 0.0, course: 0.0, hdop: 0.0 }
     if kind == "GGA" {
         let q = field(line, 6)
         if q.is_empty() || q == "0" { return .Some(none) }
@@ -61,13 +67,18 @@ pub fn nmea(line: [u8]) -> Option<Fix> {
         let .Some(lon) = nmea_angle(field(line, 4), field(line, 5), 180.0) else { return .Some(none) }
         let alt = field(line, 9)
         let sats = std.num.parse_u64(field(line, 7)) ?? 0
-        return .Some(Fix { ok: true, lat: lat, lon: lon, has_alt: !alt.is_empty(), alt_m: std.num.parse_f64(alt) ?? 0.0, sats: sats })
+        return .Some(Fix { ok: true, lat: lat, lon: lon, has_alt: !alt.is_empty(), alt_m: std.num.parse_f64(alt) ?? 0.0, sats: sats, has_speed: false, kmh: 0.0, course: 0.0, hdop: std.num.parse_f64(field(line, 8)) ?? 0.0 })
     }
     if kind == "RMC" {
         if field(line, 2) != "A" { return .Some(none) }
         let .Some(lat) = nmea_angle(field(line, 3), field(line, 4), 90.0) else { return .Some(none) }
         let .Some(lon) = nmea_angle(field(line, 5), field(line, 6), 180.0) else { return .Some(none) }
-        return .Some(Fix { ok: true, lat: lat, lon: lon, has_alt: false, alt_m: 0.0, sats: 0 })
+        let knots = std.num.parse_f64(field(line, 7)) ?? -1.0
+        let turn = std.num.parse_f64(field(line, 8)) ?? 0.0
+        return .Some(Fix {
+            ok: true, lat: lat, lon: lon, has_alt: false, alt_m: 0.0, sats: 0, hdop: 0.0,
+            has_speed: knots >= 0.0 && knots < 2000.0, kmh: knots * 1.852, course: if turn >= 0.0 && turn <= 360.0 { turn } else { 0.0 },
+        })
     }
     .None
 }
@@ -121,6 +132,7 @@ test "gps sentences" {
     assert f.ok && f.lat > 48.1172 && f.lat < 48.1174 && f.lon > 11.516 && f.lon < 11.517 && f.has_alt && f.sats == 8
     let .Some(r) = nmea(b("$$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A")) else { assert false; return }
     assert r.ok && r.lat > 48.1172 && !r.has_alt
+    assert f.hdop == 0.9 && !f.has_speed && r.has_speed && r.kmh > 41.4 && r.kmh < 41.6 && r.course == 84.4
     assert nmea(b("$$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*48")).is_none()
     for s in ["", "$$", "$$GPGGA", "$$*00", "$$GPGGA,*7A", "$$GPRMC,,V,,,,,,,,,,N*53"] { if nmea(b(s)) is .Some(x) { assert !x.ok } }
 }
