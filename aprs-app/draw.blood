@@ -251,7 +251,7 @@ fn ports(a: App, mut v: ui.View<Msg>) {
 }
 
 fn port_settings(a: App, f: Iface, mut v: ui.View<Msg>) {
-    labelled(mut v, "host", "Host name, or serial port such as /dev/ttyUSB0", f.host, .Host)
+    labelled(mut v, "host", "Host name, or serial port such as ${if std.os.windows() { "COM3" } else { "/dev/ttyUSB0" }}", f.host, .Host)
     if f.proto != .Internet {
         button(mut v, "find", "Show serial ports", false, .FindPorts)
         if a.looked {

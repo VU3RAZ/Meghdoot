@@ -470,10 +470,11 @@ fn App.tick(mut a: App, links: Vec<std.sync.Channel<Cmd>>, events: std.sync.Chan
 fn config_path() -> str needs { std.sys.Env } {
     let own = std.sys.Env.var("MEGHDOOT_CONFIG") ?? ""
     if !own.is_empty() { return own }
+    if std.os.windows() { return "${std.sys.Env.var("APPDATA") ?? "."}/Meghdoot/meghdoot.conf" }
     "${std.sys.Env.var("HOME") ?? "."}/.config/meghdoot.conf"
 }
 
-fn App.update(mut a: App, move msg: Msg, links: Vec<std.sync.Channel<Cmd>>, events: std.sync.Channel<Event>) needs { std.sys.Clock, std.sys.Fs, std.sys.Env } {
+fn App.update(mut a: App, move msg: Msg, links: Vec<std.sync.Channel<Cmd>>, events: std.sync.Channel<Event>) needs { std.sys.Clock, std.sys.Fs, std.sys.Env, Native } {
     match move msg {
         .Tick => a.tick(links, events)
         .Connect => {
@@ -524,7 +525,10 @@ fn App.update(mut a: App, move msg: Msg, links: Vec<std.sync.Channel<Cmd>>, even
         .ToggleStreets => { a.set.streets = !a.set.streets; a.look() }
         .ToggleMine => a.mine = !a.mine
         .Save => {
-            let r = try std.sys.write_text(config_path(), a.set.to_text())
+            let path = config_path()
+            // The folder is not there yet on a new computer.
+            if std.bytes.rfind_byte(std.bytes.of_str(path), 47u8) is .Some(cut) { let _ = try std.sys.Fs.make_dir_all(path[0..cut]) }
+            let r = try std.sys.write_text(path, a.set.to_text())
             a.note = if r.is_ok() { "Saved" } else { "Could not save ${config_path()}" }
             if r.is_ok() { a.restart(links); a.note = "Saved" }
         }
@@ -607,7 +611,8 @@ fn App.update(mut a: App, move msg: Msg, links: Vec<std.sync.Channel<Cmd>>, even
 }
 
 /// Serial ports by the names that say what is plugged in, or by plain names.
-fn serial_ports() -> Vec<str> needs { std.sys.Fs } {
+fn serial_ports() -> Vec<str> needs { std.sys.Fs, Native } {
+    if std.os.windows() { return com_ports() }
     let out: Vec<str> = []
     let named: Vec<std.sys.DirEntry> = std.sys.Fs.list("/dev/serial/by-id") ?? []
     for e in named { if !e.name.starts_with(".") { out.push("/dev/serial/by-id/${e.name}") } }
@@ -627,12 +632,18 @@ pub fn degrees(v: f64) -> str {
 
 /// Where fetched street map tiles are kept.
 fn tile_dir() -> str needs { std.sys.Env } {
+    if std.os.windows() { return "${std.sys.Env.var("LOCALAPPDATA") ?? "."}/Meghdoot/tiles" }
     let cache = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
     if cache.is_empty() { cache = "${std.sys.Env.var("HOME") ?? "."}/.cache" }
     "${cache}/meghdoot/tiles"
 }
 
-fn data_dir() -> str needs { std.sys.Env } { std.sys.Env.var("MEGHDOOT_DATA") ?? "data" }
+fn data_dir() -> str needs { std.sys.Env, Native } {
+    let own = std.sys.Env.var("MEGHDOOT_DATA") ?? ""
+    if !own.is_empty() { return own }
+    let dir = app_dir()
+    if dir.is_empty() { "data" } else { "${dir}/data" }
+}
 
 /// `--decode FILE` reads captured lines and reports what the decoder made of them.
 fn decode_file(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
@@ -656,7 +667,7 @@ fn decode_file(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     0u8
 }
 
-fn step(mut a: App, move m: Msg, move c: ui.Cmds<Msg>, links: Vec<std.sync.Channel<Cmd>>, events: std.sync.Channel<Event>, host: u64, jobs: std.sync.Channel<TileJob>, news: std.sync.Channel<TileNews>) -> ui.Cmds<Msg> needs { std.sys.Clock, std.sys.Fs, std.sys.Env, ui.WindowHost } {
+fn step(mut a: App, move m: Msg, move c: ui.Cmds<Msg>, links: Vec<std.sync.Channel<Cmd>>, events: std.sync.Channel<Event>, host: u64, jobs: std.sync.Channel<TileJob>, news: std.sync.Channel<TileNews>) -> ui.Cmds<Msg> needs { std.sys.Clock, std.sys.Fs, std.sys.Env, ui.WindowHost, Native } {
     // Quicker while pictures are on their way.
     if m is .Tick { c.after(std.time.millis(if a.street_view() && !a.streets.missing.is_empty() { 50 } else { 200 }), .Tick) }
     if m is .Quit { c.push(ui.Effect<Msg>.Quit) }
@@ -666,7 +677,7 @@ fn step(mut a: App, move m: Msg, move c: ui.Cmds<Msg>, links: Vec<std.sync.Chann
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, ui.WindowHost, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, Native, ui.WindowHost, std.tasks.PoolTasks } {
         let args = std.os.args()
         if args.len() == 2 && args[0] == "--decode" { return decode_file(args[1]) }
         let set = Settings.parse(std.sys.Fs.read_text(config_path()) ?? "")

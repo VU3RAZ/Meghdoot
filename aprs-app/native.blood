@@ -1,0 +1,51 @@
+namespace aprs_app
+
+/// See native/host.c. Only used on Windows.
+pub shareable extern service Native {
+    fn com_open(name: [u8], baud: u32) -> u64 = "mg_com_open"
+    fn com_read(h: u64, mut buf: [u8]) -> i64 = "mg_com_read"
+    fn com_write(h: u64, bytes: [u8]) -> i32 = "mg_com_write"
+    fn com_close(h: u64) -> () = "mg_com_close"
+    fn com_list(mut buf: [u8]) -> u64 = "mg_com_list"
+    fn run(line: [u8]) -> i32 = "mg_run"
+    fn app_dir(mut buf: [u8]) -> u64 = "mg_app_dir"
+}
+
+fn text_of(part: buf<u8>, n: u64) -> str {
+    let view: [u8] = std.buf.slice<u8>(part, 0, n)
+    std.text.from_utf8_lossy(view)
+}
+
+/// The folder the program is in; empty on Linux.
+pub fn app_dir() -> str needs { Native } {
+    let part = std.buf.filled<u8>(4096, 0u8)
+    let n = {
+        let into: [u8] = std.buf.slice_mut<u8>(mut part, 0, 4096)
+        Native.app_dir(mut into)
+    }
+    text_of(part, n)
+}
+
+pub fn com_ports() -> Vec<str> needs { Native } {
+    let part = std.buf.filled<u8>(4096, 0u8)
+    let n = {
+        let into: [u8] = std.buf.slice_mut<u8>(mut part, 0, 4096)
+        Native.com_list(mut into)
+    }
+    let out: Vec<str> = []
+    for l in text_of(part, n).split("\n") { if !l.is_empty() { out.push(l.clone()) } }
+    out
+}
+
+/// "COM3" and the like.
+pub fn is_com(name: str) -> bool {
+    let t = std.text.ascii_upper_str(name.trim())
+    if t.len() < 4 || t.len() > 6 || !t.starts_with("COM") { return false }
+    for i in 3..t.len() { if t.byte(i) < 48u8 || t.byte(i) > 57u8 { return false } }
+    true
+}
+
+test "names of COM ports" {
+    assert is_com("COM3") && is_com(" com12 ")
+    assert !is_com("COM") && !is_com("com.example.org") && !is_com("/dev/ttyUSB0") && !is_com("")
+}

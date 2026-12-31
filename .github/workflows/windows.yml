@@ -1,0 +1,58 @@
+name: windows
+on:
+  push:
+    branches: [windows]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  VERSION: "1.0"
+  BLOOD: "0.0.28"
+  BLOOD_CPU: x86-64
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: |
+          $b = "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD"
+          Invoke-WebRequest "$b/blood-$env:BLOOD-windows-x86_64.zip" -OutFile blood.zip
+          Invoke-WebRequest "$b/SHA256SUMS.txt" -OutFile sums.txt
+          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD/tools/install/install.ps1" -OutFile install.ps1
+          mkdir z | Out-Null; Move-Item blood.zip "z/blood-$env:BLOOD-windows-x86_64.zip"
+          ./install.ps1 -ArchivePath "z/blood-$env:BLOOD-windows-x86_64.zip" -ChecksumsPath sums.txt
+          Remove-Item -Recurse z, sums.txt, install.ps1
+          "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
+      - name: Build
+        run: |
+          clang --version
+          blood build aprs_app.main -o meghdoot.exe
+          if ($LASTEXITCODE) { exit 1 }
+          Get-Item meghdoot.exe | Format-List Length, VersionInfo
+      - name: Test
+        run: |
+          $env:MEGHDOOT_DATA = "$PWD/data"
+          blood test
+      - name: Package
+        run: |
+          choco install nsis -y --no-progress | Select-Object -Last 2
+          mkdir dist | Out-Null
+          & "${env:ProgramFiles(x86)}\NSIS\makensis.exe" /V2 "/DVERSION=$env:VERSION" packaging\meghdoot.nsi
+          if ($LASTEXITCODE) { exit 1 }
+          $p = "Meghdoot-$env:VERSION"; mkdir "$p\data" | Out-Null
+          Copy-Item meghdoot.exe, README.md, LICENSE, packaging\licenses\blood-MIT.txt $p
+          Copy-Item data\* "$p\data"
+          Compress-Archive $p "dist\Meghdoot-$env:VERSION-windows-x64.zip"
+          Get-ChildItem dist
+      - name: Install, start, look, remove
+        run: pwsh -File packaging/try-windows.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows
+          path: |
+            dist
+            shots

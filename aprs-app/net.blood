@@ -27,13 +27,14 @@ const RETRY_MS: u64 = 10000
 /// Servers send a comment every 20 seconds, so a minute of silence is a dead line.
 const SILENCE_NS: u64 = 60000000000
 
-struct Line { fd: std.os.Fd, serial: bool }
+/// `com` is a Windows COM port; then there is no `fd`.
+struct Line { fd: Option<std.os.Fd>, serial: bool, com: u64 }
 
 fn say(out: std.sync.Channel<Event>, slot: u64, up: bool, ready: bool, text: str) {
     let _ = out.send(Event.Link { slot: slot, up: up, ready: ready, text: text.clone() })
 }
 
-pub fn network(slot: u64, cmds: std.sync.Channel<Cmd>, out: std.sync.Channel<Event>) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Process, std.os.Libc } {
+pub fn network(slot: u64, cmds: std.sync.Channel<Cmd>, out: std.sync.Channel<Event>) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Process, std.os.Libc, Native } {
     let want: Option<Job> = .None
     let wait_ms = 0u64
     loop {
@@ -76,7 +77,7 @@ fn dial(job: Job) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Dns } {
 }
 
 /// Opens a serial port: raw bytes, 8 bits, no handshake.
-fn open_serial(job: Job) -> Option<std.os.Fd> needs { std.sys.Process, std.os.Libc } {
+fn open_serial(job: Job) -> Option<std.os.Fd> needs { std.sys.Process, std.os.Libc, Native } {
     let speed = std.num.parse_u64(job.port) ?? 0
     if speed == 0 { return .None }
     // Read and write, not our terminal, never wait, not passed on to other programs.
@@ -90,22 +91,37 @@ fn open_serial(job: Job) -> Option<std.os.Fd> needs { std.sys.Process, std.os.Li
     .Some(fd)
 }
 
-fn Line.put(l: Line, bytes: [u8]) -> bool needs { std.sys.Net, std.os.Libc } {
+fn Line.put(l: Line, bytes: [u8]) -> bool needs { std.sys.Net, std.os.Libc, Native } {
+    if l.com != 0 { return bytes.len() == 0 || Native.com_write(l.com, bytes) != 0 }
+    let .Some(fd) = l.fd else { return false }
     if l.serial {
-        let r = try std.os.write_all(l.fd, bytes)
+        let r = try std.os.write_all(fd, bytes)
         return r.is_ok()
     }
-    let r = try std.sys.Net.send(l.fd, bytes)
+    let r = try std.sys.Net.send(fd, bytes)
     r.is_ok()
 }
 
 /// Adds what has arrived to `buf`. False when the other end is gone.
-fn Line.fetch(l: Line, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Net, std.os.Libc } {
+fn Line.fetch(l: Line, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Net, std.os.Libc, Native } {
+    if l.com != 0 {
+        let part = std.buf.filled<u8>(4096, 0u8)
+        let n = {
+            let into: [u8] = std.buf.slice_mut<u8>(mut part, 0, 4096)
+            Native.com_read(l.com, mut into)
+        }
+        if n > 0 {
+            let view: [u8] = std.buf.slice<u8>(part, 0, n.to_u64())
+            buf.push_bytes(view)
+        }
+        return n >= 0
+    }
+    let .Some(fd) = l.fd else { return false }
     if l.serial {
         let part = std.buf.filled<u8>(4096, 0u8)
         let r = {
             let into: [u8] = std.buf.slice_mut<u8>(mut part, 0, 4096)
-            try l.fd.read(mut into)
+            try fd.read(mut into)
         }
         return match move r {
             .Ok(n) => {
@@ -118,27 +134,40 @@ fn Line.fetch(l: Line, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Net, st
         }
     }
     while buf.len() < 65536 {
-        let r = try std.sys.Net.readable(l.fd)
+        let r = try std.sys.Net.readable(fd)
         let .Ok(n) = r else { return false }
         if n == 0 { return true }
-        let got = std.sys.Net.recv_upto(l.fd, mut buf, 65536) ?? 0
+        let got = std.sys.Net.recv_upto(fd, mut buf, 65536) ?? 0
         if got == 0 { return false }
     }
     true
 }
 
-fn session(slot: u64, job: Job, cmds: std.sync.Channel<Cmd>, out: std.sync.Channel<Event>) -> After needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Process, std.os.Libc } {
+fn session(slot: u64, job: Job, cmds: std.sync.Channel<Cmd>, out: std.sync.Channel<Event>) -> After needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Process, std.os.Libc, Native } {
     say(out, slot, false, false, if job.serial { "opening ${job.host}" } else { "connecting to ${job.host}" })
+    if is_com(job.host) {
+        let speed = std.num.parse_u64(job.port) ?? 0
+        let com = if speed == 0 || speed > 4000000 { 0 } else { Native.com_open(std.bytes.of_str(std.text.ascii_upper_str(job.host.trim())), speed.to_u32()) }
+        if com == 0 { return .Lost { why: "cannot open ${job.host}" } }
+        let link = Line { fd: .None, serial: true, com: com }
+        let after = talk(slot, job, link, cmds, out)
+        Native.com_close(com)
+        let Line { fd: none, .. } = move link
+        if move none is .Some(fd) { std.os.close_quiet(move fd) }
+        return after
+    }
     let opened = if job.serial { open_serial(job) } else { dial(job) }
     let .Some(fd) = move opened else { return .Lost { why: if job.serial { "cannot open ${job.host}" } else { "cannot reach ${job.host} port ${job.port}" } } }
-    let link = Line { fd: move fd, serial: job.serial }
+    let link = Line { fd: .Some(move fd), serial: job.serial, com: 0 }
     let after = talk(slot, job, link, cmds, out)
     let Line { fd: old, .. } = move link
-    if job.serial { std.os.close_quiet(move old) } else { std.sys.Net.close_quiet(move old) }
+    if move old is .Some(fd) {
+        if job.serial { std.os.close_quiet(move fd) } else { std.sys.Net.close_quiet(move fd) }
+    }
     after
 }
 
-fn talk(slot: u64, job: Job, link: Line, cmds: std.sync.Channel<Cmd>, out: std.sync.Channel<Event>) -> After needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+fn talk(slot: u64, job: Job, link: Line, cmds: std.sync.Channel<Cmd>, out: std.sync.Channel<Event>) -> After needs { std.sys.Net, std.sys.Clock, std.os.Libc, Native } {
     // Commands for a text-mode TNC, typed one at a time with pauses.
     let typed: Vec<str> = []
     let hello = match job.proto {
@@ -206,7 +235,7 @@ fn talk(slot: u64, job: Job, link: Line, cmds: std.sync.Channel<Cmd>, out: std.s
     }
 }
 
-fn send_line(job: Job, link: Line, line: [u8], mut typed: Vec<str>) -> bool needs { std.sys.Net, std.os.Libc } {
+fn send_line(job: Job, link: Line, line: [u8], mut typed: Vec<str>) -> bool needs { std.sys.Net, std.os.Libc, Native } {
     match job.proto {
         .Internet => {
             let all: Vec<u8> = []

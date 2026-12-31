@@ -39,7 +39,7 @@ pub struct Iface {
     on: bool
 }
 
-pub fn Iface.serial(f: Iface) -> bool { f.host.trim().starts_with("/") }
+pub fn Iface.serial(f: Iface) -> bool { f.host.trim().starts_with("/") || is_com(f.host) }
 
 pub fn Iface.new(slot: u64, p: Proto) -> Iface {
     let (host, port, extra) = match p {
