@@ -47,7 +47,8 @@ A lit amber lamp marks what is switched on. TX at the top is red while any inter
 
 The left side shows a short card for each: state, frequency, Start, Sending. What can be set opens in a window over the map:
 **Settings…** on a card, "Add an interface…", "iGate, digipeater…", and Setup. Save keeps the changes, Undo takes those of an
-interface back, and Close or Esc brings back the map.
+interface back, and Close or Esc brings back the map. Keys that need a connection, such as Go to or Send my position, are grey until
+there is one.
 
 The arrow on each card hides everything but its state.
 
@@ -148,6 +149,11 @@ Symbols: from [Xastir](https://github.com/Xastir/Xastir), GPLv2.
 ## Licence
 
 GNU General Public License, version 2: see `LICENSE`. wgpu-native and the Blood libraries are under the MIT licence, see `packaging/licenses`.
+
+## Messages
+
+**Send through** in the Messages tab: all interfaces that are connected with sending on, or only one. A message keeps its choice
+when it is repeated (up to five times, until the other station confirms it). Positions and objects always go through all.
 
 ## Station details (Setup, page Details)
 

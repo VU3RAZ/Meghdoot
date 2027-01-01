@@ -77,6 +77,8 @@ pub enum Msg {
     HomeHere
     Beacon
     SendText
+    /// The interface for new messages; none means all.
+    Through { slot: Option<u64> }
     Pick { name: str }
     Reply { to: str }
     Center
@@ -160,6 +162,7 @@ pub struct App {
     labels: bool
     trails: bool
     mine: bool
+    via: Option<u64>
     search: str
     to: str
     text: str
@@ -222,7 +225,7 @@ pub fn App.new(move set: Settings, move map: MapData, move icons: Icons) -> App 
         note: "", now: 0, clock: "", cx: 0.0, cy: 0.0, z: 5.0, vw: 1280.0 - SIDE, vh: 800.0 - HEAD, seen: std.sync.Atomic.new(0u64), streets: Streets.new(), ask: false,
         sheets: [ui.ImageId.none(), ui.ImageId.none()], front: 0, sheet_w: 0.0, sheet_h: 0.0, wheel_at: 0, segs: [], marks: [],
         held: false, moved: false, px: 0.0, py: 0.0, hover: "", picked: "", follow: false, labels: true,
-        trails: true, mine: true, search: "", to: "", text: "", next_id: 1, order: [], shown: 0,
+        trails: true, mine: true, via: .None, search: "", to: "", text: "", next_id: 1, order: [], shown: 0,
         rest_at: 0, begun: 0, digi: aprs_core.Digi.new(), obj: NONE, alerts: [], near: [], alerts_at: 0, alerts_text: "off", told: [], alert: "",
         recs: [], kept: "off", folder: "", apply: true, light: false, daylight: false, dress: true, heading: 0.0, headed: false, scanning: "", scanned: [], silent: false, radios: [],
     }
@@ -598,6 +601,14 @@ fn App.sound_setting(mut a: App, slot: u64, key: str, text: str, links: Vec<std.
     if key == "speaker" && a.set.ifaces[i].snd.monitor { a.listen(slot, true, a.set.ifaces[i].snd.loudness(), text, links) }
 }
 
+/// Whether the radio of a sound modem answers, so that it can be set.
+pub fn App.linked(a: App, slot: u64) -> bool { a.states[slot].up && a.states[slot].dial != 0 }
+
+/// What has to be done before a grey key works.
+fn App.first(a: App, slot: u64) -> str {
+    if a.states[slot].wanted { "Interface ${a.set.number(slot)} is not connected yet" } else { "Start interface ${a.set.number(slot)} first" }
+}
+
 /// Opens the window over the map.
 fn App.show_pop(mut a: App, what: Pop, sheet: u64) {
     if what is .Iface { slot } && what != a.pop { a.undo = if a.iface(slot) is .Some(i) { [a.set.ifaces[i].clone()] } else { [] } }
@@ -691,7 +702,7 @@ fn App.call(a: App) -> str { std.text.ascii_upper_str(a.set.call.trim()) }
 
 fn App.may_send(mut a: App) -> bool {
     if a.able() { return true }
-    a.note = if !a.running() { "Connect first" } else if !aprs_core.radio_call(a.call()) { "This callsign cannot be used on the air" } else { "Sending is off on every interface that is up. See Ports" }
+    a.note = if !a.running() { "Connect first" } else if !aprs_core.radio_call(a.call()) { "This callsign cannot be used on the air" } else { "No interface is connected with sending on" }
     false
 }
 
@@ -743,7 +754,10 @@ fn App.compose(mut a: App) {
     let to = std.text.ascii_upper_str(a.to.trim())
     let text = a.text.trim()
     if to.is_empty() || to.len() > 9 || text.is_empty() { a.note = "Fill in a callsign and a text"; return }
-    if !a.may_send() { return }
+    if a.via is .Some(slot) {
+        let ready = match a.iface(slot) { .Some(i) => a.can_send(i), .None => false }
+        if !ready { a.note = "Interface ${a.set.number(slot)} is not connected with sending on. Start it, or send through another one"; return }
+    } else if !a.may_send() { return }
     // 67 characters is the limit, and { | ~ have a meaning of their own.
     let clean = std.bytes.Bytes.new()
     for c in std.bytes.of_str(text) {
@@ -755,24 +769,32 @@ fn App.compose(mut a: App) {
     let clock = a.clock.clone()
     a.db.add_chat(aprs_core.Chat {
         from: from, to: to, text: clean.into_str_lossy(), id: id, outgoing: true, acked: false, failed: false,
-        tries: 0, next_ns: a.now, clock: clock,
+        tries: 0, next_ns: a.now, clock: clock, via: a.via,
     })
     a.text = ""
 }
 
+struct Due { info: str, via: Option<u64> }
+
 /// Messages of ours that are due: first at once, then after 30, 60, 120 and 240 seconds.
-fn App.due(mut a: App) -> Vec<str> {
-    let out: Vec<str> = []
+fn App.due(mut a: App) -> Vec<Due> {
+    let out: Vec<Due> = []
     if !a.able() { return out }
     for i in 0..a.db.chats.len() {
         let c = a.db.chats[i]
         if !c.outgoing || c.acked || c.failed || a.now < c.next_ns { continue }
+        // One that is bound to an interface waits for it, and does not go elsewhere.
+        if c.via is .Some(slot) {
+            let ready = match a.iface(slot) { .Some(at) => a.can_send(at), .None => false }
+            if !ready { continue }
+        }
         if c.tries >= 5 { a.db.chats[i].failed = true; continue }
         let line = aprs_core.message_info(c.to, c.text, c.id)
         let wait = 30u64 << c.tries
+        let via = c.via
         a.db.chats[i].tries += 1
         a.db.chats[i].next_ns = a.now + wait * SECOND
-        out.push(line)
+        out.push(Due { info: line, via: via })
     }
     out
 }
@@ -861,7 +883,11 @@ fn App.tick(mut a: App, links: Vec<std.sync.Channel<Cmd>>, events: std.sync.Chan
         a.sort()
         if a.follow { a.center() }
     }
-    for info in a.due() { a.transmit(info, links) }
+    for d in a.due() {
+        if d.via is .Some(slot) {
+            if a.iface(slot) is .Some(i) { a.send_on(i, d.info, links) }
+        } else { a.transmit(d.info, links) }
+    }
     a.regular(links)
     if !a.alerts.is_empty() && a.now > a.alerts_at + 10 * SECOND { a.weigh() }
 }
@@ -1003,6 +1029,9 @@ fn App.update(mut a: App, move msg: Msg, links: Vec<std.sync.Channel<Cmd>>, even
             if a.iface(slot) is .Some(i) {
                 a.halt(slot, links)
                 let _ = try a.set.ifaces.remove(i)
+                // The slot may be given to another interface.
+                if a.via == .Some(slot) { a.via = .None }
+                for j in 0..a.db.chats.len() { if a.db.chats[j].via == .Some(slot) { a.db.chats[j].failed = !a.db.chats[j].acked; a.db.chats[j].via = .None } }
                 a.fresh(slot)
                 a.pop = .None
                 a.note = "Interface ${i + 1} removed. Press Save to keep it so"
@@ -1048,10 +1077,10 @@ fn App.update(mut a: App, move msg: Msg, links: Vec<std.sync.Channel<Cmd>>, even
         .UseRadio { at, slot } => a.use_radio(at, slot, links)
         // The scan itself is started in `step`, which has the channel.
         .Scan { .. } => {}
-        .Monitor { slot, on, volume, card } => a.listen(slot, on, volume, card, links)
+        .Monitor { slot, on, volume, card } => if on && !a.states[slot].up { a.note = a.first(slot) } else { a.listen(slot, on, volume, card, links) }
         .OwnSpot { slot, text } => { if a.iface(slot) is .Some(i) { a.set.ifaces[i].snd.freq = text } }
         .Tune { slot, hz } => {
-            if a.iface(slot) is .Some(i) {
+            if !a.linked(slot) { a.note = if a.states[slot].up { "The radio does not answer yet" } else { a.first(slot) } } else if a.iface(slot) is .Some(i) {
                 a.states[slot].dial = 0
                 a.states[slot].dialled = "Setting the radio to ${mhz(hz)} MHz"
                 let _ = links[slot].send(Cmd.Tune { snd: a.set.ifaces[i].snd.clone(), hz: hz })
@@ -1066,7 +1095,7 @@ fn App.update(mut a: App, move msg: Msg, links: Vec<std.sync.Channel<Cmd>>, even
             }
         }
         .ClearPath { slot } => { if a.iface(slot) is .Some(i) { a.set.ifaces[i].extra = ""; a.note = "Press Save to keep it" } }
-        .ToggleSignal { slot } => a.states[slot].signal = !a.states[slot].signal
+        .ToggleSignal { slot } => if a.states[slot].up { a.states[slot].signal = !a.states[slot].signal } else { a.note = a.first(slot) }
         .Theme { name } => { a.set.theme = name; a.dress = true; a.keep_display() }
         .Large { on } => { if a.set.large != on { a.set.large = on; a.dress = true; a.keep_display() } }
         .Digi { mode } => a.set.digi = mode
@@ -1148,6 +1177,7 @@ fn App.update(mut a: App, move msg: Msg, links: Vec<std.sync.Channel<Cmd>>, even
             }
         }
         .SendText => a.compose()
+        .Through { slot } => a.via = slot
         .Pick { name } => { a.picked = name; a.follow = false; a.center() }
         .Reply { to } => { a.to = to; a.tab = .Messages; a.pop = .None }
         .Center => a.center()

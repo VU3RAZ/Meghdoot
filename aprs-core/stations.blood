@@ -42,6 +42,8 @@ pub struct Chat {
     pub tries: u64
     pub next_ns: u64
     pub clock: str
+    /// The only interface it may leave through; none means all.
+    pub via: Option<u64>
 }
 
 pub struct Db {
@@ -159,7 +161,7 @@ priv fn Db.message(mut db: Db, r: Report, me: str, clock: str) -> Heard {
     if !known {
         db.add_chat(Chat {
             from: r.from.clone(), to: r.to.clone(), text: r.text.clone(), id: r.msg_id.clone(),
-            outgoing: false, acked: false, failed: false, tries: 0, next_ns: 0, clock: clock.clone(),
+            outgoing: false, acked: false, failed: false, tries: 0, next_ns: 0, clock: clock.clone(), via: .None,
         })
     }
     // Repeats are acknowledged again: the sender did not hear us.
@@ -216,7 +218,7 @@ test "stations collect a trail, and messages are acknowledged once each time hea
 
 test "our messages are marked when the answer comes" {
     let db = Db.new()
-    db.add_chat(Chat { from: "VU3RAZ", to: "VU2ABC", text: "hi", id: "12", outgoing: true, acked: false, failed: false, tries: 1, next_ns: 0, clock: "" })
+    db.add_chat(Chat { from: "VU3RAZ", to: "VU2ABC", text: "hi", id: "12", outgoing: true, acked: false, failed: false, tries: 1, next_ns: 0, clock: "", via: .None })
     let _ = db.line("VU2ABC>APRS::VU3RAZ   :ack13", "VU3RAZ", 5, "")
     assert !db.chats[0].acked
     let _ = db.line("VU2ABC>APRS::VU3RAZ   :ack12", "VU3RAZ", 5, "")

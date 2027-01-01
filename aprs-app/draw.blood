@@ -65,6 +65,16 @@ fn button(k: Skin, mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg
     }
 }
 
+/// A key that needs something first. It is grey until then; pressing it tells what is missing.
+fn press_if(k: Skin, mut v: ui.View<Msg>, key: str, label: str, ready: bool, move msg: Msg) {
+    if ready { press(k, mut v, key, label, move msg); return }
+    let st = v.style(ui.Style { bg: .Some(k.panel()), border: .Some(k.line()), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(10.0, 5.0) })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, style: st }) { mut v =>
+        v.on_click(move msg)
+        say_text(k, mut v, "t", label, k.faint().with_alpha(0.6), 0.9)
+    }
+}
+
 /// A key that does something at once.
 fn press(k: Skin, mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
     let st = v.style(ui.Style { bg: .Some(k.key()), hover_bg: .Some(k.key_hi()), border: .Some(k.edge()), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(10.0, 5.0) })
@@ -149,7 +159,7 @@ fn header(a: App, mut v: ui.View<Msg>) {
         if v.width() > 1180.0 { say_text(k, mut v, "count", "${a.db.lines} packets   ${a.db.stations.len()} stations", k.muted(), 0.9) }
         say_text(k, mut v, "clock", "${a.clock} UTC", k.ink(), 0.95)
         button(k, mut v, "aa", "Aa", a.set.large, .Large { on: !a.set.large })
-        press(k, mut v, "beacon", "Send my position", .Beacon)
+        press_if(k, mut v, "beacon", "Send my position", a.able(), .Beacon)
         if a.running() { press(k, mut v, "off", "Disconnect", .Disconnect) } else { main_key(k, mut v, "on", "Connect", .Connect) }
         press(k, mut v, "quit", "Quit", .Quit)
     }
@@ -273,10 +283,21 @@ fn messages(a: App, mut v: ui.View<Msg>) {
             if a.mine && !for_me && !c.to.starts_with("BLN") { continue }
             v.col_ix(i, ui.Box { gap: 2.0, pad: ui.Insets.all(8.0), style: st }) { mut v =>
                 v.on_click(.Reply { to: if c.outgoing { c.to.clone() } else { c.from.clone() } })
-                let state = if !c.outgoing { "" } else if c.acked { "  delivered" } else if c.failed { "  no answer" } else { "  sent, waiting for an answer" }
+                let state = if !c.outgoing { "" } else if c.acked { "  delivered" } else if c.failed { "  no answer" } else if c.tries == 0 { "  waiting for the interface" } else { "  sent, waiting for an answer" }
                 say_text(k, mut v, "who", "${c.clock}  ${c.from} to ${c.to}${state}", if for_me { k.accent() } else { k.muted() }, 0.85)
                 say_text(k, mut v, "text", c.text, k.ink(), 0.95)
             }
+        }
+    }
+    v.col("via", ui.Box { gap: 4.0 }) { mut v =>
+        small(k, mut v, "t", "Send through", k.muted())
+        button(k, mut v, "all", "All that are connected", a.via.is_none(), .Through { slot: .None })
+        for i in 0..a.set.ifaces.len() {
+            let f = a.set.ifaces[i]
+            let on = a.via == .Some(f.slot)
+            if !f.send && !on { continue }
+            let state = if !f.send { ", sending off" } else if a.states[f.slot].ready { "" } else { ", not connected" }
+            v.col_ix(i, ui.Box {}) { mut v => button(k, mut v, "b", "${i + 1}  ${f.proto.title()}${state}", on, .Through { slot: .Some(f.slot) }) }
         }
     }
     input(k, mut v, "to", "To callsign", a.to, .To)
@@ -426,11 +447,11 @@ fn card_body(a: App, f: Iface, mut v: ui.View<Msg>) {
     }
     if f.proto != .Sound { return }
     v.row("show", ui.Box { gap: 6.0 }) { mut v =>
-        button(k, mut v, "sig", "Signal", s.signal, .ToggleSignal { slot: f.slot })
-        if !f.snd.monitor { button(k, mut v, "mon", "Monitor", false, .Monitor { slot: f.slot, on: true, volume: f.snd.loudness(), card: f.snd.speaker.clone() }) }
+        if s.up { button(k, mut v, "sig", "Signal", s.signal, .ToggleSignal { slot: f.slot }) } else { press_if(k, mut v, "sig", "Signal", false, .ToggleSignal { slot: f.slot }) }
+        if !s.up { press_if(k, mut v, "mon", "Monitor", false, .Monitor { slot: f.slot, on: true, volume: f.snd.loudness(), card: f.snd.speaker.clone() }) } else if !f.snd.monitor { button(k, mut v, "mon", "Monitor", false, .Monitor { slot: f.slot, on: true, volume: f.snd.loudness(), card: f.snd.speaker.clone() }) }
         press(k, mut v, "frq", "Frequencies…", .Open { what: .Iface { slot: f.slot }, sheet: 1 })
     }
-    if f.snd.monitor { monitor(a, f, mut v) }
+    if f.snd.monitor && s.up { monitor(a, f, mut v) }
     let clash = a.set.clash(f)
     if !clash.is_empty() { wrapped(k, mut v, "clash", clash, k.red()) }
     if s.signal && s.up { signal(a, f, mut v) }
@@ -504,10 +525,17 @@ fn spots(a: App, f: Iface, mut v: ui.View<Msg>) {
     let k = a.skin()
     let s = a.states[f.slot]
     let can = f.snd.tunes()
+    let ready = a.linked(f.slot)
     let list = f.snd.spots()
     v.col("spots", ui.Box { gap: 5.0 }) { mut v =>
         if !s.dialled.is_empty() { wrapped(k, mut v, "said", s.dialled, if s.dialled.starts_with("Not") { k.red() } else { k.teal() }) }
         if !can { wrapped(k, mut v, "how", "To set the radio from here, scan for it on the page Radio, or choose its kind there. Otherwise set it by hand.", k.accent()) }
+        if can && !ready {
+            v.row("first", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                small(k, mut v, "t", if !s.wanted { "The radio is not connected." } else if s.mode == "does not answer" { "The radio does not answer. Is it switched on?" } else { "Waiting for the radio…" }, k.accent())
+                if !s.wanted { main_key(k, mut v, "run", "Start", .Run { slot: f.slot }) }
+            }
+        }
         for i in 0..list.len() {
             let at = list[i].hz
             v.row_ix(i, ui.Box { gap: 8.0, align: .Center }) { mut v =>
@@ -515,7 +543,7 @@ fn spots(a: App, f: Iface, mut v: ui.View<Msg>) {
                 v.text("hz", "${mhz(at)} ${mode_at(at)}", v.style(ui.Style { color: .Some(k.ink()), font: ui.Font { scale: 0.92, face: ui.FACE_SEMIBOLD } }))
                 small(k, mut v, "who", list[i].name, k.muted())
                 v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
-                if can { press(k, mut v, "go", "Go to", .Tune { slot: f.slot, hz: at }) }
+                if can { press_if(k, mut v, "go", "Go to", ready, .Tune { slot: f.slot, hz: at }) }
             }
         }
         if list.is_empty() { wrapped(k, mut v, "none", "No APRS frequency is agreed on for this mode. Enter the one you use.", k.muted()) }
@@ -528,7 +556,7 @@ fn spots(a: App, f: Iface, mut v: ui.View<Msg>) {
             if own is .Some(hz) {
                 small(k, mut v, "m", mode_at(hz), k.muted())
                 v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
-                if can { press(k, mut v, "go", "Go to", .Tune { slot: f.slot, hz: hz }) }
+                if can { press_if(k, mut v, "go", "Go to", ready, .Tune { slot: f.slot, hz: hz }) }
             }
         }
         wrapped(k, mut v, "law", "Send only where your licence and the local band plan allow it.", k.faint())

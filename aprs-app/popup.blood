@@ -311,6 +311,7 @@ fn card_sheet(a: App, f: Iface, mut v: ui.View<Msg>) {
     let k = a.skin()
     let s = f.snd
     let afsk = s.spec().kind == .Afsk
+    let sends = match a.iface(f.slot) { .Some(i) => a.can_send(i), .None => false }
     heading(k, mut v, "h1", "From the radio")
     pick_row(a, mut v, f.slot, "input", "Sound card", "Hears the radio", f.host, cards_of(a.ears))
     form(k, mut v, "ear", "Side", "") { mut v => choose(k, mut v, f.slot, "ear", s.ear, [("mono", "Mono"), ("left", "Left"), ("right", "Right")], 3) }
@@ -323,17 +324,19 @@ fn card_sheet(a: App, f: Iface, mut v: ui.View<Msg>) {
     form(k, mut v, "test", "Level test", "Transmits for 5 seconds") { mut v =>
         v.row("tone", ui.Box { gap: 6.0 }) { mut v =>
             if afsk {
-                press(k, mut v, "t0", "Mark", .Tone { slot: f.slot, which: 0 })
-                press(k, mut v, "t1", "Space", .Tone { slot: f.slot, which: 1 })
+                press_if(k, mut v, "t0", "Mark", sends, .Tone { slot: f.slot, which: 0 })
+                press_if(k, mut v, "t1", "Space", sends, .Tone { slot: f.slot, which: 1 })
             }
-            press(k, mut v, "t2", if afsk { "Both" } else { "Flags" }, .Tone { slot: f.slot, which: 2 })
-            press(k, mut v, "t3", "End", .Tone { slot: f.slot, which: 9 })
+            press_if(k, mut v, "t2", if afsk { "Both" } else { "Flags" }, sends, .Tone { slot: f.slot, which: 2 })
+            press_if(k, mut v, "t3", "End", sends, .Tone { slot: f.slot, which: 9 })
         }
     }
     line(k, mut v, "l2")
     heading(k, mut v, "h3", "To your ears")
     pick_row(a, mut v, f.slot, "speaker", "Sound card", "Never the one to the radio", s.speaker, cards_of(a.mouths))
-    form(k, mut v, "mon", "Monitor", "Plays what the radio hears") { mut v => monitor(a, f, mut v) }
+    form(k, mut v, "mon", "Monitor", "Plays what the radio hears") { mut v =>
+        if a.states[f.slot].up { monitor(a, f, mut v) } else { press_if(k, mut v, "off", "Monitor", false, .Monitor { slot: f.slot, on: true, volume: s.loudness(), card: s.speaker.clone() }) }
+    }
     line(k, mut v, "l3")
     snd_row(k, mut v, f.slot, "rate", "Samples per second", "48000 suits nearly all", s.rate, SHORT)
 }
