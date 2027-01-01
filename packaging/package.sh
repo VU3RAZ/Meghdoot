@@ -2,7 +2,7 @@
 # Make dist/meghdoot_VERSION_amd64.deb and dist/Meghdoot-VERSION-linux-x86_64.tar.gz from a finished build.
 set -e
 cd "$(dirname "$(readlink -f "$0")")/.."
-V=1.3; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT; mkdir -p dist
+V=1.3.1; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT; mkdir -p dist
 install -Dm755 -t "$T/d/usr/lib/meghdoot" meghdoot meghdoot-ax25
 install -Dm644 -t "$T/d/usr/lib/meghdoot" .sysroot/local/lib/libwgpu_native.so
 install -Dm644 -t "$T/d/usr/share/meghdoot" data/world.amap data/symbols.bin

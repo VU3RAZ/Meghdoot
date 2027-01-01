@@ -39,6 +39,8 @@ pub enum Msg {
     Tell { on: bool }
     LogOn { on: bool }
     Remove { slot: u64 }
+    /// Asks first whether to remove the interface; none takes the question back.
+    AskRemove { slot: Option<u64> }
     Run { slot: u64 }
     Halt { slot: u64 }
     ToggleSend { slot: u64 }
@@ -163,6 +165,7 @@ pub struct App {
     trails: bool
     mine: bool
     via: Option<u64>
+    asking: Option<u64>
     search: str
     to: str
     text: str
@@ -225,7 +228,7 @@ pub fn App.new(move set: Settings, move map: MapData, move icons: Icons) -> App 
         note: "", now: 0, clock: "", cx: 0.0, cy: 0.0, z: 5.0, vw: 1280.0 - SIDE, vh: 800.0 - HEAD, seen: std.sync.Atomic.new(0u64), streets: Streets.new(), ask: false,
         sheets: [ui.ImageId.none(), ui.ImageId.none()], front: 0, sheet_w: 0.0, sheet_h: 0.0, wheel_at: 0, segs: [], marks: [],
         held: false, moved: false, px: 0.0, py: 0.0, hover: "", picked: "", follow: false, labels: true,
-        trails: true, mine: true, via: .None, search: "", to: "", text: "", next_id: 1, order: [], shown: 0,
+        trails: true, mine: true, via: .None, asking: .None, search: "", to: "", text: "", next_id: 1, order: [], shown: 0,
         rest_at: 0, begun: 0, digi: aprs_core.Digi.new(), obj: NONE, alerts: [], near: [], alerts_at: 0, alerts_text: "off", told: [], alert: "",
         recs: [], kept: "off", folder: "", apply: true, light: false, daylight: false, dress: true, heading: 0.0, headed: false, scanning: "", scanned: [], silent: false, radios: [],
     }
@@ -613,6 +616,7 @@ fn App.first(a: App, slot: u64) -> str {
 fn App.show_pop(mut a: App, what: Pop, sheet: u64) {
     if what is .Iface { slot } && what != a.pop { a.undo = if a.iface(slot) is .Some(i) { [a.set.ifaces[i].clone()] } else { [] } }
     a.pop = what
+    a.asking = .None
     a.picking = ""
     a.sheet = sheet
     a.note = ""
@@ -941,6 +945,16 @@ fn App.keep_display(mut a: App) needs { std.sys.Fs, std.sys.Env } {
     let _ = try std.sys.write_text(path, with_display(old ?? "", a.set))
 }
 
+/// Takes one interface out of the file and leaves the rest of it alone.
+fn App.keep_removal(mut a: App, kind: str, was: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let path = config_path()
+    let old: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(file) = old else { return false }
+    let .Some(rest) = without_iface(file, kind, was) else { return false }
+    let r = try std.sys.write_text(path, with_display(rest, a.set))
+    r.is_ok()
+}
+
 /// Asks the desktop every few seconds whether it uses light colours, while told to.
 fn daylight_task(ask: std.sync.Channel<bool>, out: std.sync.Channel<Event>) needs { std.sys.Process, Native } {
     let on = false
@@ -996,13 +1010,13 @@ fn App.update(mut a: App, move msg: Msg, links: Vec<std.sync.Channel<Cmd>>, even
             }
         }
         .Open { what, sheet } => if a.pop == what && a.sheet == sheet { a.pop = .None } else { a.show_pop(what, sheet) }
-        .Sheet { n } => { if a.sheet != n { a.picking = "" }; a.sheet = n; a.peek = true }
+        .Sheet { n } => { a.asking = .None; if a.sheet != n { a.picking = "" }; a.sheet = n; a.peek = true }
         .Picking { key } => { a.picking = key; a.peek = true }
         .Picked { slot, key, text } => {
             a.picking = ""
             if a.iface(slot) is .Some(i) { if key == "host" { a.set.ifaces[i].host = text } else { a.sound_setting(slot, key, text, links) } }
         }
-        .ClosePop => a.pop = .None
+        .ClosePop => { a.asking = .None; a.pop = .None }
         .Undo => {
             if a.undo.len() == 1 && a.iface(a.undo[0].slot) is .Some(i) {
                 // What acts at once stays as it is now.
@@ -1025,16 +1039,21 @@ fn App.update(mut a: App, move msg: Msg, links: Vec<std.sync.Channel<Cmd>>, even
         .Rest { on } => { a.set.rest = on; a.rest_at = 0 }
         .Tell { on } => a.set.tell = on
         .LogOn { on } => a.set.log = on
+        .AskRemove { slot } => a.asking = slot
         .Remove { slot } => {
+            a.asking = .None
             if a.iface(slot) is .Some(i) {
                 a.halt(slot, links)
+                let was = a.states[slot].kept.clone()
+                let kind = a.set.ifaces[i].proto.word()
                 let _ = try a.set.ifaces.remove(i)
                 // The slot may be given to another interface.
                 if a.via == .Some(slot) { a.via = .None }
                 for j in 0..a.db.chats.len() { if a.db.chats[j].via == .Some(slot) { a.db.chats[j].failed = !a.db.chats[j].acked; a.db.chats[j].via = .None } }
                 a.fresh(slot)
                 a.pop = .None
-                a.note = "Interface ${i + 1} removed. Press Save to keep it so"
+                // Only the removal is saved; other changes still wait for Save.
+                a.note = if was.is_empty() || a.keep_removal(kind, was) { "Interface ${i + 1} removed" } else { "Interface ${i + 1} removed, but not saved. Press Save in Setup" }
             }
         }
         .Run { slot } => { if a.iface(slot) is .Some(i) { a.start(i, links) } }

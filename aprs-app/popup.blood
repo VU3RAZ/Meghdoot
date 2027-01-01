@@ -342,10 +342,17 @@ fn card_sheet(a: App, f: Iface, mut v: ui.View<Msg>) {
 }
 
 /// What every interface has at the end of its settings.
-fn last_rows(k: Skin, f: Iface, mut v: ui.View<Msg>) {
+fn last_rows(a: App, f: Iface, mut v: ui.View<Msg>) {
+    let k = a.skin()
     form(k, mut v, "on", "Starts with Connect", "") { mut v => yes_no(k, mut v, f.on, .StartsOn { slot: f.slot, on: true }, .StartsOn { slot: f.slot, on: false }) }
     line(k, mut v, "lr")
-    press(k, mut v, "del", "Remove this interface", .Remove { slot: f.slot })
+    if a.asking != .Some(f.slot) { press(k, mut v, "del", "Remove this interface…", .AskRemove { slot: .Some(f.slot) }); return }
+    say_text(k, mut v, "ask", "Remove interface ${a.set.number(f.slot)}?", k.accent(), 1.0)
+    small(k, mut v, "sure", "Its settings are deleted at once.", k.muted())
+    v.row("sure2", ui.Box { gap: 8.0 }) { mut v =>
+        main_key(k, mut v, "yes", "Remove", .Remove { slot: f.slot })
+        press(k, mut v, "no", "Keep", .AskRemove { slot: .None })
+    }
 }
 
 fn more_sheet(a: App, f: Iface, mut v: ui.View<Msg>) {
@@ -355,7 +362,7 @@ fn more_sheet(a: App, f: Iface, mut v: ui.View<Msg>) {
         note(k, mut v, "hfp", "Short wave needs no digipeater path: many stations pass on what they hear, and it makes each packet longer.", k.accent())
         press(k, mut v, "hfc", "Clear the path", .ClearPath { slot: f.slot })
     }
-    last_rows(k, f, mut v)
+    last_rows(a, f, mut v)
 }
 
 /// The settings of everything that is no sound modem.
@@ -382,7 +389,7 @@ fn link_sheet(a: App, f: Iface, mut v: ui.View<Msg>) {
     if f.proto == .Internet { link_row(k, mut v, f.slot, "filter", "Filter", "r/latitude/longitude/km", f.extra, .Extra, LONG) }
     if f.proto.radio() { link_row(k, mut v, f.slot, "path", "Digipeater path", "Usually WIDE1-1,WIDE2-1", f.extra, .Extra, LONG) }
     if f.proto == .Kiss || f.proto == .Agwpe { link_row(k, mut v, f.slot, "chan", "Radio channel", "0 for the first", f.chan, .Chan, SHORT) }
-    last_rows(k, f, mut v)
+    last_rows(a, f, mut v)
 }
 
 fn Proto.about(p: Proto) -> str {

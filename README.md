@@ -6,13 +6,13 @@ An APRS client and iGate for Linux and Windows by VU3RAZ, written in Blood. The 
 
 ## Install
 
-**Windows** 10 or 11, 64-bit Intel/AMD: run `Meghdoot-1.3-windows-x64-setup.exe` (no administrator rights needed), or
+**Windows** 10 or 11, 64-bit Intel/AMD: run `Meghdoot-1.3.1-windows-x64-setup.exe` (no administrator rights needed), or
 unpack the `.zip`. The installer is not signed, so Windows may warn about an unknown publisher.
 
 **Linux:** needs a 64-bit Intel/AMD desktop with glibc 2.38 or newer (Ubuntu 24.04, Debian 13 or later). From the
 [releases page](https://github.com/VU3RAZ/Meghdoot/releases):
 
-- Debian, Ubuntu, Mint: `sudo apt install ./meghdoot_1.3_amd64.deb`, then start Meghdoot from the menu.
+- Debian, Ubuntu, Mint: `sudo apt install ./meghdoot_1.3.1_amd64.deb`, then start Meghdoot from the menu.
 - Others: unpack the `.tar.gz` and start `./run.sh`. `curl` must be installed for the street map and the warnings.
 
 First enter your callsign under Setup, then switch on what you need under Interfaces. You need an amateur radio licence to send.
@@ -47,7 +47,8 @@ A lit amber lamp marks what is switched on. TX at the top is red while any inter
 
 The left side shows a short card for each: state, frequency, Start, Sending. What can be set opens in a window over the map:
 **Settings…** on a card, "Add an interface…", "iGate, digipeater…", and Setup. Save keeps the changes, Undo takes those of an
-interface back, and Close or Esc brings back the map. Keys that need a connection, such as Go to or Send my position, are grey until
+interface back, and Close or Esc brings back the map. "Remove this interface…" (page More) asks
+first and is saved at once. Keys that need a connection, such as Go to or Send my position, are grey until
 there is one.
 
 The arrow on each card hides everything but its state.

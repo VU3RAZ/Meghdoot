@@ -490,6 +490,28 @@ fn with_display(file: str, s: Settings) -> str {
     out
 }
 
+/// The file without the interface that has these settings; none if it is not there.
+fn without_iface(file: str, kind: str, gist: str) -> Option<str> {
+    let out = ""
+    let gone = false
+    for l in file.lines() {
+        if !gone && l.starts_with("iface=${kind}|") {
+            let one = Settings.parse(l)
+            if one.ifaces.len() == 1 && one.ifaces[0].gist() == gist { gone = true; continue }
+        }
+        out.push("${l}\n")
+    }
+    if gone { .Some(out) } else { .None }
+}
+
+test "one interface is taken out of the file" {
+    let file = "call=VU3RAZ\niface=kiss|a|1|0|yes|no|\niface=sound|default||0|no|yes||mode=1200\niface=kiss|b|1|0|yes|no|\n"
+    let s = Settings.parse(file)
+    assert without_iface(file, "sound", s.ifaces[1].gist()) == .Some("call=VU3RAZ\niface=kiss|a|1|0|yes|no|\niface=kiss|b|1|0|yes|no|\n")
+    assert without_iface(file, "kiss", s.ifaces[2].gist()) == .Some("call=VU3RAZ\niface=kiss|a|1|0|yes|no|\niface=sound|default||0|no|yes||mode=1200\n")
+    assert without_iface(file, "internet", s.ifaces[2].gist()) is .None
+}
+
 test "the look is kept without touching the other settings" {
     let s = Settings { theme: "light", large: true, call: "TYPED", ..Settings.default() }
     let t = with_display("call=VU3RAZ\ntheme=dark\niface=kiss|a|1|0|yes|no|\n", s)
