@@ -1,0 +1,313 @@
+namespace aprs_app
+
+// The sound modem as an interface: sound card, push-to-talk and channel access.
+
+/// Opened push-to-talk: a handle of host.c, or a connection to rigctld.
+struct Ptt { kind: str, port: u64, rig: Option<std.os.Fd>, flip: bool, arg: u64, on: bool }
+
+fn hex(t: str) -> u64 {
+    let v = 0u64
+    for c in std.bytes.of_str(std.text.ascii_upper_str(t.trim().replace("0x", "").replace("h", ""))) {
+        let d = if c >= 48u8 && c <= 57u8 { c - 48u8 } else if c >= 65u8 && c <= 70u8 { c - 55u8 } else { return 0 }
+        v = (v * 16 + d.to_u64()) % 65536
+    }
+    v
+}
+
+/// The CI-V command that keys a radio or lets go.
+fn civ(address: u64, on: bool) -> Vec<u8> { [0xFEu8, 0xFEu8, address.to_u8(), 0xE0u8, 0x1Cu8, 0x00u8, if on { 1u8 } else { 0u8 }, 0xFDu8] }
+/// Tells a CM108 chip to drive one of its pins.
+fn cm108(pin: u64, on: bool) -> Vec<u8> {
+    let bit = (1u64 << (pin - 1)).to_u8()
+    [0u8, 0u8, if on { bit } else { 0u8 }, bit, 0u8]
+}
+
+fn Ptt.open(s: Sound) -> Result<Ptt, str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, Native } {
+    let to = s.ptt_port.trim().clone()
+    if s.ptt == "vox" { return .Ok(Ptt { kind: "vox", port: 0, rig: .None, flip: false, arg: 0, on: false }) }
+    if to.is_empty() { return .Err("push-to-talk has no port yet") }
+    if s.ptt == "rigctl" {
+        let colon = std.bytes.find_byte(to, 0, to.len(), 58u8)
+        let dialled = dial_to(to[0..colon], if colon < to.len() { to[colon + 1..].clone() } else { "4532" })
+        let .Some(fd) = move dialled else { return .Err("rigctld does not answer at ${to}") }
+        return .Ok(Ptt { kind: "rigctl", port: 0, rig: .Some(move fd), flip: false, arg: 0, on: false })
+    }
+    let arg = 0u64
+    if s.ptt == "civ" {
+        arg = hex(s.ptt_arg)
+        if arg == 0 || arg > 0xDF { return .Err("the CI-V address is missing") }
+    }
+    if s.ptt == "cm108" {
+        if std.os.windows() { return .Err("CM108 works on Linux only") }
+        if !to.starts_with("/dev/hidraw") { return .Err("a CM108 is a device like /dev/hidraw0") }
+        arg = if s.ptt_arg.trim().is_empty() { 3 } else { whole(s.ptt_arg) }
+        if arg == 0 || arg > 8 { return .Err("the CM108 pin must be 1 to 8") }
+    }
+    let port = Native.ptt_open(std.bytes.of_str(to), whole(s.ptt_speed).to_u32())
+    if port == 0 { return .Err(why_not()) }
+    if !key_port(s.ptt, port, arg, s.flip, false) { Native.ptt_close(port); return .Err("push-to-talk does not work on this port") }
+    .Ok(Ptt { kind: s.ptt.clone(), port: port, rig: .None, flip: s.flip, arg: arg, on: false })
+}
+
+fn key_port(kind: str, port: u64, arg: u64, flip: bool, on: bool) -> bool needs { Native } {
+    match kind {
+        "rts" | "dtr" => Native.ptt_line(port, if kind == "dtr" { 1i32 } else { 0i32 }, if on != flip { 1i32 } else { 0i32 }) != 0
+        "civ" => Native.ptt_write(port, civ(arg, on)) != 0
+        "cm108" => Native.ptt_write(port, cm108(arg, on)) != 0
+        _ => false
+    }
+}
+
+/// False when the radio could not be told.
+fn Ptt.key(mut p: Ptt, on: bool) -> bool needs { std.sys.Net, std.sys.Clock, Native } {
+    p.on = on
+    if p.rig is .Some(fd) {
+        let r = try std.sys.Net.send(fd, std.bytes.of_str(if on { "T 1\n" } else { "T 0\n" }))
+        if !r.is_ok() { return false }
+        // rigctld answers "RPRT 0" when the radio has done it.
+        let until = std.sys.Clock.now() + 1000 * MS
+        let got = std.bytes.Bytes.new()
+        while std.sys.Clock.now() < until {
+            let waiting = std.sys.Net.readable(fd) ?? 0
+            if waiting == 0 { std.sys.Clock.sleep(std.time.millis(5)); continue }
+            if (std.sys.Net.recv_upto(fd, mut got, 4096) ?? 0) == 0 { return false }
+            let text = std.text.from_utf8_lossy(got.view_of())
+            if text.contains("RPRT 0") { return true }
+            if text.contains("RPRT -") { return false }
+        }
+        return false
+    }
+    p.kind == "vox" || key_port(p.kind, p.port, p.arg, p.flip, on)
+}
+
+/// Lets go of the radio first, whatever happened.
+fn Ptt.close(mut p: Ptt) needs { std.sys.Net, std.sys.Clock, Native } {
+    if p.on { if !p.key(false) { let _ = p.key(false) } }
+    if p.port != 0 { Native.ptt_close(p.port); p.port = 0 }
+}
+
+/// Samples of the modem for the card: two channels, level from 0 to 1.
+fn for_card(sound: [f32], level: f64, mouth: str) -> Vec<i16> {
+    let out: Vec<i16> = Vec.with_capacity<i16>(sound.len() * 2)
+    let k = (level * 32767.0).to_f32()
+    for x in sound {
+        let v = (std.f32.clamp(x, -1.0f32, 1.0f32) * k).round().to_i16()
+        out.push(if mouth == "right" { 0i16 } else { v })
+        out.push(if mouth == "left" { 0i16 } else { v })
+    }
+    out
+}
+
+/// What the card heard, as the modem wants it: one channel, -1 to 1.
+fn from_card(part: [i16], chans: u64, ear: str) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(part.len())
+    let side = if ear == "right" { 1u64 } else { 0u64 }
+    for i in 0..part.len() / chans { out.push(part[i * chans + (if chans > 1 { side } else { 0 })].to_f32() / 32768.0f32) }
+    out
+}
+
+const READ: u64 = 19200
+/// A packet that found no free moment for so long is dropped.
+const STALE_NS: u64 = 60000000000
+/// Packets in one transmission take no longer than this together.
+const LONGEST: u64 = 10
+
+struct Waiting { frame: Vec<u8>, since: u64 }
+
+fn sound_session(slot: u64, job: Job, cmds: std.sync.Channel<Cmd>, out: std.sync.Channel<Event>) -> After needs { std.sys.Net, std.sys.Dns, std.sys.Clock, Native } {
+    let spec = job.snd.spec()
+    if !spec.fault().is_empty() { return .Lost { why: spec.fault() } }
+    // One channel unless a side was chosen.
+    let chans = if job.snd.ear == "mono" { 1u32 } else { 2u32 }
+    say(out, slot, false, false, "opening ${job.host}")
+    let ear = Native.snd_open(std.bytes.of_str(job.host), 0i32, spec.rate.to_u32(), chans)
+    if ear == 0 { return .Lost { why: "input: ${why_not()}" } }
+    let mouth = if job.send { Native.snd_open(std.bytes.of_str(job.snd.output.trim()), 1i32, spec.rate.to_u32(), 2u32) } else { 0u64 }
+    if job.send && mouth == 0 {
+        let why = why_not()
+        Native.snd_close(ear)
+        return .Lost { why: "output: ${why}" }
+    }
+    // Nothing of the radio's port is touched while sending is off.
+    let quiet = Sound { ptt: "vox", ..job.snd.clone() }
+    let after: After = match Ptt.open(if job.send { job.snd.clone() } else { quiet }) {
+        .Err(why) => After.Lost { why: why.clone() }
+        .Ok(p) => on_air(slot, job, spec, ear, mouth, chans.to_u64(), move p, cmds, out)
+    }
+    if mouth != 0 { Native.snd_close(mouth) }
+    Native.snd_close(ear)
+    after
+}
+
+fn on_air(slot: u64, job: Job, spec: aprs_core.ModemSpec, ear: u64, mouth: u64, chans: u64, move ptt: Ptt, cmds: std.sync.Channel<Cmd>, out: std.sync.Channel<Event>) -> After needs { std.sys.Net, std.sys.Clock, Native } {
+    let after = modem_loop(slot, job, spec, ear, mouth, chans, mut ptt, cmds, out)
+    // Every way out of the loop passes here: no sound, and the radio receives.
+    if mouth != 0 { Native.snd_drop(mouth) }
+    ptt.close()
+    let Ptt { rig: rig, .. } = move ptt
+    if move rig is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    after
+}
+
+fn modem_loop(slot: u64, job: Job, spec: aprs_core.ModemSpec, ear: u64, mouth: u64, chans: u64, mut ptt: Ptt, cmds: std.sync.Channel<Cmd>, out: std.sync.Channel<Event>) -> After needs { std.sys.Net, std.sys.Clock, Native } {
+    let modem = aprs_core.Modem.new(spec)
+    let s = job.snd
+    let lead = std.num.clamp(whole(s.lead), 20, 5000)
+    let tail = std.num.clamp(whole(s.tail), 10, 2000)
+    let wait_ns = std.num.clamp(whole(s.slot), 10, 2000) * MS
+    let chance = std.num.clamp(whole(s.persist), 1, 255)
+    let level = std.f64.clamp(number(s.level) ?? 50.0, 0.0, 100.0) / 100.0
+    let tilt = number(s.tilt) ?? 0.0
+    let queue: Vec<Waiting> = []
+    let tone = 9u64
+    let sound: Vec<i16> = []
+    let played = 0u64
+    let talking = false
+    let limit = 0u64
+    // Our own sound may still be on its way in.
+    let deaf = 0u64
+    let try_at = 0u64
+    let dice = std.sys.Clock.now() | 1
+    let heard_at = std.sys.Clock.now()
+    let told_at = 0u64
+    let told = ""
+    let extra = ""
+    // Loudest since somebody began to send.
+    let loud: f64 = 0.0
+    let part = std.buf.filled<i16>(READ, 0i16)
+    loop {
+        match cmds.recv_timeout(15 * MS) {
+            .Ok(c) => match c {
+                .Start { job: next } => return .Again { job: next.clone() }
+                .Stop => return .Stop
+                .Quit => return .Quit
+                .Send { line } => if job.send && queue.len() < 30 {
+                    if aprs_core.line_to_frame(line) is .Some(f) { queue.push(Waiting { frame: f, since: std.sys.Clock.now() }) }
+                }
+                .Tone { which } => if which == 9 { if talking && tone != 9 { limit = 0 } } else if job.send && !talking { tone = which }
+            }
+            .Err(.Closed) => return .Quit
+            .Err(.Timeout) => {}
+        }
+        let now = std.sys.Clock.now()
+        // Listen.
+        let n = {
+            let into: [i16] = std.buf.slice_mut<i16>(mut part, 0, READ)
+            Native.snd_read(ear, mut into)
+        }
+        if n < 0 { return .Lost { why: "the sound input is gone" } }
+        if n > 0 {
+            heard_at = now
+            if s.duplex || !talking && now >= deaf {
+                let view: [i16] = std.buf.slice<i16>(part, 0, n.to_u64())
+                let heard = from_card(view, chans, s.ear)
+                let was = modem.busy()
+                let caught: Vec<aprs_core.Caught> = modem.hear(heard)
+                if !was && caught.is_empty() { loud = 0.0f64 }
+                for x in heard { if x.abs().to_f64() > loud { loud = x.abs().to_f64() } }
+                for h in caught {
+                    frame(slot, h.frame, out)
+                    extra = ", last packet ${(loud * 100.0).round().to_u64()} %${if spec.decoders > 1 && spec.kind == .Afsk { ", ${h.off_hz.round().to_i64()} Hz off" } else { "" }}"
+                }
+            }
+        } else if now > heard_at + 5000 * MS { return .Lost { why: "no sound comes from the input" } }
+        // Talk.
+        if talking {
+            if played < sound.len() {
+                let all: [i16] = sound
+                let k = Native.snd_write(mouth, all[played..])
+                if k < 0 { return .Lost { why: "the sound output is gone" } }
+                played += k.to_u64()
+            }
+            let done = played >= sound.len() && Native.snd_left(mouth) == 0
+            if done || now >= limit {
+                Native.snd_drop(mouth)
+                if !ptt.key(false) { return .Lost { why: "push-to-talk does not answer" } }
+                talking = false
+                tone = 9
+                deaf = now + 100 * MS
+                // Others get their chance before our next one.
+                try_at = now + wait_ns
+                if !done && limit != 0 { return .Lost { why: "the sound output is stuck" } }
+            }
+        } else if job.send && (tone != 9 || !queue.is_empty()) && now >= try_at {
+            while !queue.is_empty() && now > queue[0].since + STALE_NS { queue.drop_front(1); extra = ", channel busy, a packet was dropped" }
+            try_at = now + wait_ns
+            dice = dice ^ ((dice & 0x7FFFFFFFFFF) << 13)
+            dice = dice ^ (dice >> 7)
+            dice = dice ^ ((dice & 0x7FFFFFFFFFF) << 17)
+            let free = s.duplex || !modem.busy() && now >= deaf && dice % 256 <= chance
+            if free && (tone != 9 || !queue.is_empty()) {
+                let raw = if tone != 9 { aprs_core.test_sound(spec, tone, 5000, tilt) } else {
+                    let frames: Vec<Vec<u8>> = []
+                    let bits = 0u64
+                    while !queue.is_empty() && (frames.is_empty() || bits + queue[0].frame.len() * 8 < spec.bps * LONGEST) {
+                        bits += queue[0].frame.len() * 8
+                        frames.push(queue[0].frame.clone())
+                        queue.drop_front(1)
+                    }
+                    aprs_core.modulate(spec, frames, lead, tail, tilt)
+                }
+                sound = for_card(raw, level, s.mouth)
+                played = 0
+                // Two seconds more than it takes, then the radio is let go whatever the card says.
+                limit = now + raw.len() * 1000 / spec.rate * MS + 2000 * MS
+                talking = true
+                if !ptt.key(true) { return .Lost { why: "push-to-talk does not answer" } }
+            }
+        }
+        // Tell.
+        if now >= told_at {
+            told_at = now + 500 * MS
+            let (peak, _) = modem.level()
+            let pc = (peak * 100.0).round().to_u64()
+            let text = if talking { if tone != 9 { "sending a test tone" } else { "sending" } } else {
+                "${if modem.busy() { "signal" } else { "listening" }}, level ${pc} %${if pc >= 98 { ", too loud" } else { "" }}${if queue.is_empty() { "" } else { ", ${queue.len()} waiting" }}${extra}"
+            }
+            if text != told { say(out, slot, true, job.send, text); told = text }
+        }
+    }
+}
+
+test "what radios are told" {
+    assert civ(hex("94h"), true) == [0xFEu8, 0xFEu8, 0x94u8, 0xE0u8, 0x1Cu8, 0u8, 1u8, 0xFDu8]
+    assert hex("0x94") == 0x94 && hex("") == 0 && hex("zz") == 0
+    assert cm108(3, true) == [0u8, 0u8, 4u8, 4u8, 0u8] && cm108(3, false) == [0u8, 0u8, 0u8, 4u8, 0u8]
+}
+
+test "sides of a sound card" {
+    assert for_card([0.5f32, -2.0f32], 0.5, "both") == [8192i16, 8192i16, -16384i16, -16384i16]
+    assert for_card([1.0f32], 1.0, "left") == [32767i16, 0i16] && for_card([1.0f32], 1.0, "right") == [0i16, 32767i16]
+    assert from_card([16384i16, 0i16, -32768i16, 1i16], 2, "left") == [0.5f32, -1.0f32]
+    assert from_card([0i16, 16384i16], 2, "right") == [0.5f32] && from_card([16384i16, 0i16], 1, "mono") == [0.5f32, 0.0f32]
+}
+
+/// For `--hear MODE FILE`: prints the packets in a sound file.
+fn hear_file(mode: str, path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(m) = aprs_core.modem_mode(mode) else { std.sys.Stdio.eprintln("no mode ${mode}"); return 2u8 }
+    let .Some((rate, sound)) = aprs_core.wav_read(std.sys.Fs.read(path) ?? []) else { std.sys.Stdio.eprintln("not a WAV file with 16 bits: ${path}"); return 2u8 }
+    let spec = aprs_core.ModemSpec { kind: m.kind, bps: m.bps, mark: m.mark, space: m.space, rate: rate, decoders: m.decoders, step: 30.0 }
+    if !spec.fault().is_empty() { std.sys.Stdio.eprintln(spec.fault()); return 2u8 }
+    // Half a second more, so that the last packet gets out.
+    for _ in 0..rate / 2 { sound.push(0.0f32) }
+    let modem = aprs_core.Modem.new(spec)
+    let n = 0u64
+    for h in modem.hear(sound) {
+        n += 1
+        let line = if aprs_core.frame_to_line(h.frame) is .Some(l) { std.text.from_utf8_lossy(l) } else { "not APRS, ${h.frame.len()} bytes" }
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${line}\n"))
+    }
+    std.sys.Stdio.eprintln("${n} packets")
+    0u8
+}
+
+/// For `--sound MODE FILE PACKET`: writes a packet as a sound file.
+fn sound_file(mode: str, path: str, line: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(m) = aprs_core.modem_mode(mode) else { std.sys.Stdio.eprintln("no mode ${mode}"); return 2u8 }
+    let .Some(f) = aprs_core.line_to_frame(std.bytes.of_str(line)) else { std.sys.Stdio.eprintln("not a packet"); return 2u8 }
+    let spec = aprs_core.ModemSpec { kind: m.kind, bps: m.bps, mark: m.mark, space: m.space, rate: m.rate, decoders: m.decoders, step: 30.0 }
+    let sound = aprs_core.modulate(spec, [f], 300, 50, 0.0)
+    for i in 0..sound.len() { sound[i] = sound[i] * 0.5f32 }
+    let r = try std.sys.Fs.write(path, aprs_core.wav_bytes(m.rate, sound))
+    if r.is_ok() { 0u8 } else { 1u8 }
+}

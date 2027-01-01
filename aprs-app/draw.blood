@@ -240,13 +240,16 @@ fn ports(a: App, mut v: ui.View<Msg>) {
         }
         small(mut v, "addl", "Add an interface", c_muted())
         v.row("add1", ui.Box { gap: 6.0 }) { mut v =>
+            button(mut v, "s", "Sound modem", false, .Add { proto: .Sound })
             button(mut v, "k", "KISS TNC", false, .Add { proto: .Kiss })
             button(mut v, "a", "AGWPE", false, .Add { proto: .Agwpe })
-            button(mut v, "t", "Text TNC", false, .Add { proto: .Text })
         }
         v.row("add2", ui.Box { gap: 6.0 }) { mut v =>
+            button(mut v, "t", "Text TNC", false, .Add { proto: .Text })
             button(mut v, "g", "GPS", false, .Add { proto: .Gps })
             button(mut v, "w", "Weather", false, .Add { proto: .Weather })
+        }
+        v.row("add3", ui.Box { gap: 6.0 }) { mut v =>
             button(mut v, "i", "Internet", false, .Add { proto: .Internet })
             if !std.os.windows() { button(mut v, "x", "AX.25", false, .Add { proto: .Kernel }) }
         }
@@ -262,16 +265,119 @@ fn ports(a: App, mut v: ui.View<Msg>) {
             button(mut v, "d3", "Wide", a.set.digi == "wide", .Digi { mode: "wide" })
         }
         small(mut v, "digin", if a.set.digi == "own" { "Repeats packets that name my callsign." } else if a.set.digi == "fill" { "Repeats WIDE1-1. Right for most home stations." }
-            else if a.set.digi == "wide" { "Repeats up to WIDE3-3. Only for high places." } else { "Needs a KISS, AGWPE or AX.25 interface with sending on." }, c_faint())
+            else if a.set.digi == "wide" { "Repeats up to WIDE3-3. Only for high places." } else { "Needs a sound modem, KISS, AGWPE or AX.25 with sending on." }, c_faint())
         if a.fix.ok { small(mut v, "fix", "GPS: ${degrees(a.fix.lat)}, ${degrees(a.fix.lon)}${if a.fix.has_alt { ", ${a.fix.alt_m.round().to_i64()} m, ${a.fix.sats} satellites" } else { "" }}", c_teal()) }
         button(mut v, "save", "Save", true, .Save)
     }
 }
 
+fn snd_field(mut v: ui.View<Msg>, key: str, label: str, value: str) {
+    let st = v.style(ui.Style {
+        bg: .Some(c_bg()), border: .Some(c_line()), border_w: 1.0, radius: 6.0, color: .Some(if value.is_empty() { c_faint() } else { c_ink() }),
+        pad: ui.Insets.xy(8.0, 4.0), font: font(0.95),
+    })
+    v.col(key, ui.Box { gap: 2.0 }) { mut v =>
+        say_text(mut v, "l", label, c_muted(), 0.85)
+        v.field("f", "not filled in", value, ui.FieldSpec { h: .Fixed { pt: 30.0 }, style: st }) { move t => Msg.Snd { key: key.clone(), text: t } }
+    }
+}
+
+/// One of several words.
+fn snd_pick(mut v: ui.View<Msg>, key: str, now: str, list: Vec<(str, str)>) {
+    v.row("pick_${key}", ui.Box { gap: 6.0 }) { mut v =>
+        for w in list { button(mut v, w.0, w.1, now == w.0, .Snd { key: key.clone(), text: w.0.clone() }) }
+    }
+}
+
+fn cards(mut v: ui.View<Msg>, key: str, now: str, list: Vec<(str, str)>) {
+    for i in 0..list.len() {
+        let (name, about) = (list[i].0.clone(), list[i].1.clone())
+        v.col_ix(i + (if key == "input" { 100 } else { 200 }), ui.Box { pad: ui.Insets.xy(4.0, 2.0) }) { mut v =>
+            v.on_click(.Snd { key: key.clone(), text: name.clone() })
+            wrapped(mut v, "c", if about.is_empty() { name.clone() } else { "${about} (${name})" }, if now == name { c_teal() } else { c_accent() })
+        }
+    }
+}
+
+fn sound_settings(a: App, f: Iface, mut v: ui.View<Msg>) {
+    let s = f.snd
+    let kind = s.spec().kind
+    say_text(mut v, "h1", "Modulation", c_accent(), 0.95)
+    for m in aprs_core.modem_modes() { button(mut v, "m${m.word}", m.title, s.mode == m.word, .SoundMode { word: m.word.clone() }) }
+    if kind == .Fsk { small(mut v, "fsk", "Needs a radio with a 9600 data port and a flat", c_faint()); small(mut v, "fsk2", "sound card; a microphone socket will not do.", c_faint()) }
+    let fault = s.spec().fault()
+    if !fault.is_empty() { wrapped(mut v, "fault", "Cannot be used: ${fault}", c_red()) }
+    snd_field(mut v, "bps", "Speed, bits per second", s.bps)
+    if kind == .Afsk {
+        snd_field(mut v, "mark", "Mark tone, Hz", s.mark)
+        snd_field(mut v, "space", "Space tone, Hz", s.space)
+        snd_field(mut v, "decoders", "Decoders side by side, 1 to 15", s.decoders)
+        snd_field(mut v, "step", "Distance between them, Hz", s.step)
+    } else if kind != .Fsk { snd_field(mut v, "mark", "Carrier, Hz", s.mark) }
+    say_text(mut v, "h2", "Sound", c_accent(), 0.95)
+    button(mut v, "find", "Show sound cards", false, .FindCards)
+    snd_field(mut v, "input", "Input: from the radio", f.host)
+    cards(mut v, "input", f.host, a.ears)
+    snd_pick(mut v, "ear", s.ear, [("mono", "Mono"), ("left", "Left"), ("right", "Right")])
+    snd_field(mut v, "output", "Output: to the radio", s.output)
+    cards(mut v, "output", s.output, a.mouths)
+    snd_pick(mut v, "mouth", s.mouth, [("both", "Both sides"), ("left", "Left"), ("right", "Right")])
+    snd_field(mut v, "rate", "Samples per second", s.rate)
+    snd_field(mut v, "level", "Output level, percent", s.level)
+    if kind == .Afsk { snd_field(mut v, "tilt", "Space louder than mark, dB", s.tilt) }
+    say_text(mut v, "h3", "Push-to-talk", c_accent(), 0.95)
+    snd_pick(mut v, "ptt", s.ptt, [("vox", "VOX"), ("rts", "RTS"), ("dtr", "DTR"), ("civ", "CI-V")])
+    snd_pick(mut v, "ptt", s.ptt, if std.os.windows() { [("rigctl", "Hamlib rigctld")] } else { [("rigctl", "Hamlib rigctld"), ("cm108", "CM108")] })
+    if s.ptt == "vox" { small(mut v, "vox", "The radio keys itself when it hears sound.", c_faint()) }
+    if s.ptt != "vox" {
+        snd_field(mut v, "ptt_port", if s.ptt == "rigctl" { "Address, such as localhost:4532" } else if s.ptt == "cm108" { "Device, such as /dev/hidraw0" } else { "Serial port" }, s.ptt_port)
+        if s.ptt != "rigctl" && s.ptt != "cm108" { port_list(a, mut v) }
+    }
+    if s.ptt == "civ" {
+        snd_field(mut v, "ptt_speed", "Speed in baud", s.ptt_speed)
+        snd_field(mut v, "ptt_arg", "CI-V address in hex, 94 for an IC-7300", s.ptt_arg)
+    }
+    if s.ptt == "cm108" { snd_field(mut v, "ptt_arg", "Pin (GPIO), usually 3", s.ptt_arg) }
+    if s.ptt == "rts" || s.ptt == "dtr" { button(mut v, "flip", if s.flip { "Line on while receiving: yes" } else { "Line on while receiving: no" }, s.flip, .Snd { key: "flip", text: if s.flip { "no" } else { "yes" } }) }
+    say_text(mut v, "h4", "Timing", c_accent(), 0.95)
+    snd_field(mut v, "lead", "Flags before a packet (TXDELAY), ms", s.lead)
+    snd_field(mut v, "tail", "Flags after it (TXTAIL), ms", s.tail)
+    snd_field(mut v, "slot", "Try every (SLOTTIME), ms", s.slot)
+    snd_field(mut v, "persist", "Chance out of 255 (PERSIST)", s.persist)
+    button(mut v, "duplex", if s.duplex { "Full duplex: yes" } else { "Full duplex: no" }, s.duplex, .Snd { key: "duplex", text: if s.duplex { "no" } else { "yes" } })
+    say_text(mut v, "h5", "Level test, transmits for 5 seconds", c_accent(), 0.95)
+    v.row("tone", ui.Box { gap: 6.0 }) { mut v =>
+        if kind == .Afsk {
+            button(mut v, "t0", "Mark", false, .Tone { which: 0 })
+            button(mut v, "t1", "Space", false, .Tone { which: 1 })
+        }
+        button(mut v, "t2", if kind == .Afsk { "Both" } else { "Flags" }, false, .Tone { which: 2 })
+        button(mut v, "t3", "End", false, .Tone { which: 9 })
+    }
+    v.row("keep", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        button(mut v, "save", "Save", true, .Save)
+        small(mut v, "after", "Changes take effect with Save.", c_faint())
+    }
+}
+
+fn port_list(a: App, mut v: ui.View<Msg>) {
+    button(mut v, "findp", "Show serial ports", false, .FindPorts)
+    if !a.looked { return }
+    if a.ports.is_empty() { small(mut v, "nop", "None found", c_faint()) }
+    for i in 0..a.ports.len() {
+        let p = a.ports[i]
+        v.col_ix(i, ui.Box { pad: ui.Insets.xy(4.0, 2.0) }) { mut v =>
+            v.on_click(.UsePort { path: p.clone() })
+            small(mut v, "p", p.replace("/dev/serial/by-id/", "").replace("usb-", "").replace("_", " "), c_accent())
+        }
+    }
+    small(mut v, "care", "Opening a port can key its radio for a moment.", c_red())
+}
+
 fn port_settings(a: App, f: Iface, mut v: ui.View<Msg>) {
     if f.proto == .Weather { button(mut v, "make", make_title(f.chan), true, .NextMake { slot: f.slot }) }
-    labelled(mut v, "host", if f.proto == .Kernel { "Name of the network interface" } else if f.local() { "File" } else if f.chan == "ecowitt" { "Address of the gateway" }
-        else { "Host name, or serial port such as ${if std.os.windows() { "COM3" } else { "/dev/ttyUSB0" }}" }, f.host, .Host)
+    if f.proto == .Sound { sound_settings(a, f, mut v) } else { labelled(mut v, "host", if f.proto == .Kernel { "Name of the network interface" } else if f.local() { "File" } else if f.chan == "ecowitt" { "Address of the gateway" }
+        else { "Host name, or serial port such as ${if std.os.windows() { "COM3" } else { "/dev/ttyUSB0" }}" }, f.host, .Host) }
     if f.proto != .Internet && !f.local() {
         button(mut v, "find", "Show serial ports", false, .FindPorts)
         if a.looked {

@@ -39,7 +39,7 @@ pub fn aprs_passcode(call: str) -> u16 {
 /// The login line, without the line ending.
 pub fn aprsis_login_line(call: str, send: bool, filter: str) -> str {
     let pass = if send { "${aprs_passcode(call)}" } else { "-1" }
-    let line = "user ${call} pass ${pass} vers Meghdoot 1.2"
+    let line = "user ${call} pass ${pass} vers Meghdoot 1.3"
     if filter.len() > 0 { line.push(" filter ${filter}") }
     line
 }
@@ -57,6 +57,6 @@ test "passcode derivation matches reference algorithm" {
 }
 
 test "login line" {
-    assert aprsis_login_line("N0CALL", true, "t/m") == "user N0CALL pass 13023 vers Meghdoot 1.2 filter t/m"
-    assert aprsis_login_line("N0CALL", false, "") == "user N0CALL pass -1 vers Meghdoot 1.2"
+    assert aprsis_login_line("N0CALL", true, "t/m") == "user N0CALL pass 13023 vers Meghdoot 1.3 filter t/m"
+    assert aprsis_login_line("N0CALL", false, "") == "user N0CALL pass -1 vers Meghdoot 1.3"
 }

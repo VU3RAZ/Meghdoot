@@ -2,13 +2,15 @@ namespace aprs_app
 
 // Network tasks. Each interface has one, which keeps its connection up until told to stop.
 
-pub struct Job { proto: Proto, serial: bool, host: str, port: str, chan: u8, make: str, extra: str, send: bool, call: str }
+pub struct Job { proto: Proto, serial: bool, host: str, port: str, chan: u8, make: str, extra: str, send: bool, call: str, snd: Sound }
 
 pub enum Cmd {
     Start { job: Job }
     Stop
     /// An APRS line; the task turns it into what its TNC expects.
     Send { line: Vec<u8> }
+    /// A few seconds of tone from the sound modem: the first, the second, or both in turn.
+    Tone { which: u64 }
     Quit
 }
 
@@ -47,7 +49,7 @@ pub fn network(slot: u64, cmds: std.sync.Channel<Cmd>, out: std.sync.Channel<Eve
             .Ok(c) => match c {
                 .Start { job } => { want = .Some(job.clone()); wait_ms = 0 }
                 .Stop => { want = .None; say(out, slot, false, false, "stopped") }
-                .Send { .. } => {}
+                .Send { .. } | .Tone { .. } => {}
                 .Quit => return
             }
             .Err(.Closed) => return
@@ -68,10 +70,12 @@ pub fn network(slot: u64, cmds: std.sync.Channel<Cmd>, out: std.sync.Channel<Eve
     }
 }
 
-fn dial(job: Job) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Dns } {
-    let port = std.num.parse_u64(job.port) ?? 0
+fn dial(job: Job) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Dns } { dial_to(job.host, job.port) }
+
+fn dial_to(host: str, number: str) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Dns } {
+    let port = std.num.parse_u64(number) ?? 0
     if port == 0 || port > 65535 { return .None }
-    let hosts: Vec<str> = std.sys.Dns.resolve(job.host) ?? []
+    let hosts: Vec<str> = std.sys.Dns.resolve(host) ?? []
     let addrs: Vec<std.sys.SocketAddr> = std.sys.SocketAddr.from_dns(hosts, port.to_u16()) ?? []
     for a in addrs {
         let r = try std.sys.Net.connect(a, .Some(std.os.Timespec { sec: 8, nsec: 0 }))
@@ -149,6 +153,7 @@ fn Line.fetch(l: Line, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Net, st
 
 fn session(slot: u64, job: Job, cmds: std.sync.Channel<Cmd>, out: std.sync.Channel<Event>) -> After needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc, Native } {
     if job.proto == .Weather && job.make == "file" { return watch_file(slot, job, cmds, out) }
+    if job.proto == .Sound { return sound_session(slot, job, cmds, out) }
     if job.proto == .Kernel {
         if std.os.windows() { return .Lost { why: "only on Linux" } }
         let com = Native.com_open(std.bytes.of_str(job.host), 0u32)
@@ -192,7 +197,7 @@ fn watch_file(slot: u64, job: Job, cmds: std.sync.Channel<Cmd>, out: std.sync.Ch
                 .Start { job: next } => return .Again { job: next.clone() }
                 .Stop => return .Stop
                 .Quit => return .Quit
-                .Send { .. } => {}
+                .Send { .. } | .Tone { .. } => {}
             }
             .Err(.Closed) => return .Quit
             .Err(.Timeout) => {}
@@ -222,7 +227,7 @@ fn talk(slot: u64, job: Job, link: Line, cmds: std.sync.Channel<Cmd>, out: std.s
         .Agwpe => link.put(aprs_core.agw_raw_on())
         .Gps => job.serial || link.put(std.bytes.of_str("?WATCH={\"enable\":true,\"nmea\":true}\n"))
         .Text => { typed = ["\u{3}", "\r", "ECHO OFF\r", "MONITOR ON\r", "MYCALL ${job.call}\r"]; true }
-        .Kiss | .Weather | .Kernel => true
+        .Kiss | .Weather | .Kernel | .Sound => true
     }
     if !hello { return .Lost { why: "connection lost" } }
     let mode = if job.send { "sending allowed" } else { "receive only" }
@@ -254,6 +259,7 @@ fn talk(slot: u64, job: Job, link: Line, cmds: std.sync.Channel<Cmd>, out: std.s
                 .Start { job: next } => return .Again { job: next.clone() }
                 .Stop => return .Stop
                 .Quit => return .Quit
+                .Tone { .. } => {}
                 .Send { line } => {
                     if job.send && !send_line(job, link, line, mut typed) { return .Lost { why: "connection lost" } }
                 }
@@ -340,7 +346,7 @@ fn send_line(job: Job, link: Line, line: [u8], mut typed: Vec<str>) -> bool need
             for t in aprs_core.tnc_commands(line) { typed.push(t.clone()) }
             true
         }
-        .Gps | .Weather => true
+        .Gps | .Weather | .Sound => true
     }
 }
 

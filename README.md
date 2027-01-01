@@ -6,13 +6,13 @@ An APRS client and iGate for Linux and Windows by VU3RAZ, written in Blood. The 
 
 ## Install
 
-**Windows** 10 or 11, 64-bit Intel/AMD: run `Meghdoot-1.2-windows-x64-setup.exe` (no administrator rights needed), or
+**Windows** 10 or 11, 64-bit Intel/AMD: run `Meghdoot-1.3-windows-x64-setup.exe` (no administrator rights needed), or
 unpack the `.zip`. The installer is not signed, so Windows may warn about an unknown publisher.
 
 **Linux:** needs a 64-bit Intel/AMD desktop with glibc 2.38 or newer (Ubuntu 24.04, Debian 13 or later). From the
 [releases page](https://github.com/VU3RAZ/Meghdoot/releases):
 
-- Debian, Ubuntu, Mint: `sudo apt install ./meghdoot_1.2_amd64.deb`, then start Meghdoot from the menu.
+- Debian, Ubuntu, Mint: `sudo apt install ./meghdoot_1.3_amd64.deb`, then start Meghdoot from the menu.
 - Others: unpack the `.tar.gz` and start `./run.sh`. `curl` must be installed for the street map and the warnings.
 
 First enter your callsign under Setup, then switch on what you need under Ports. You need an amateur radio licence to send.
@@ -26,10 +26,12 @@ Needs [Blood](https://github.com/anomalyco/blood) 0.0.28, clang, bubblewrap, cur
     ./run.sh                    start it
     packaging/package.sh        make the .deb and .tar.gz
     . ./env.sh && MEGHDOOT_DATA=$PWD/data blood test
+    ./run.sh --hear MODE FILE.wav            packets in a recording; MODE is 300, 1200, 2400a, 2400b, 4800p, 4800, 9600 or 19200
+    ./run.sh --sound MODE FILE.wav PACKET    a packet as a sound file
     ./run.sh --decode FILE      run captured APRS-IS lines, or a log file, through the decoder
 
-- `aprs-core/` decoder, station and message store (`stations`), AX.25/KISS/AGWPE/TNC text and iGate rules (`radio`), digipeater (`digi`), objects, GPS and weather (`sensors`, `wxstation`), warnings (`alerts`), login. No window or network code.
-- `aprs-app/` one task per interface (`net`), street map (`tiles`), log and databases (`records`), warnings (`warn`), map file (`mapdata`), settings (`config`), state (`main`), window (`draw`).
+- `aprs-core/` decoder, station and message store (`stations`), AX.25/KISS/AGWPE/TNC text and iGate rules (`radio`), sound modem (`modem`, `wave`), digipeater (`digi`), objects, GPS and weather (`sensors`, `wxstation`), warnings (`alerts`), login. No window or network code.
+- `aprs-app/` one task per interface (`net`), sound cards and push-to-talk (`sound`, `native/host.c`), street map (`tiles`), log and databases (`records`), warnings (`warn`), map file (`mapdata`), settings (`config`), state (`main`), window (`draw`).
 - `tools/` makes `data/world.amap` and `data/symbols.bin`.
 - `.sysroot/` window library headers and wgpu-native v29.0.1.1, used by `build.sh` and `run.sh`.
 - Settings are in `~/.config/meghdoot.conf`, on Windows in `%APPDATA%\Meghdoot`. `MEGHDOOT_CONFIG` names another file.
@@ -43,6 +45,7 @@ Every kind takes a host name, or a serial port when the address starts with `/` 
 | Kind | Use |
 |---|---|
 | APRS-IS | internet servers |
+| Sound modem | a radio at the sound card, without any TNC or other program, see below |
 | KISS TNC | Direwolf port 8001, or a KISS TNC on a serial port |
 | AGWPE | Direwolf port 8000, or AGWPE and its relatives |
 | Text-mode TNC | TNC2-style TNC with `cmd:` prompt, also with a GPS on the same serial port |
@@ -53,6 +56,33 @@ Every kind takes a host name, or a serial port when the address starts with `/` 
 iGate: air to internet follows the APRS-IS rules (not TCPIP, TCPXX, NOGATE, RFONLY or queries). Internet to air
 passes messages only, to stations heard by radio within the hour, at most 6 a minute.
 Opening a serial port raises RTS and DTR, which can key a radio.
+
+## Sound modem
+
+Ports, "Sound modem": connects an HF, VHF or UHF radio through a sound card or the radio's own USB sound.
+
+| Modulation | Use |
+|---|---|
+| 300 AFSK, 1600/1800 Hz | HF in SSB |
+| 1200 AFSK, 1200/2200 Hz (Bell 202) | VHF and UHF in FM, the usual one for APRS |
+| 2400 QPSK (V.26 A or B), 4800 8PSK (V.27) | FM through the microphone and speaker sockets |
+| 4800, 9600, 19200 G3RUH | FM through the 9600 data port; 19200 needs a sound card with 96000 samples per second |
+
+Speed, tones, carrier and sample rate can be changed, so other AFSK pairs work, too (2110/2310 Hz for example).
+For HF several decoders listen side by side, 30 Hz apart, for stations that are off frequency; the status line says how
+far off the last one was.
+
+- **Input and output** are separate: any card, left, right or both. "Show sound cards" lists them (ALSA names on Linux).
+- **Push-to-talk:** VOX, RTS or DTR of a serial port, CI-V (Icom), Hamlib's `rigctld`, and on Linux a CM108 chip
+  (`/dev/hidraw...`, which your user must be allowed to write).
+- **Timing:** TXDELAY, TXTAIL, SLOTTIME, PERSIST and full duplex, as in a TNC, but in milliseconds.
+- **Level:** receiving, a last packet of 20 to 80 % is good. For sending use the level test: turn up the output until the radio
+  is fully driven, then back; on SSB the ALC must not move. Switch the radio's speech processor off.
+
+Sending is off until you switch it on, and until then the push-to-talk port is not opened. A packet waits while the channel
+is busy, at most a minute. The radio is let go two seconds after a transmission should have ended, whatever happens to the sound
+card, and when the program ends. With CI-V or rigctld a crash or a lost cable can leave it keyed, so set the time-out timer of the radio.
+FX.25, IL2P and connected-mode packet are not there. Tested with Direwolf 1.8.1 in both directions, not yet with a radio.
 
 GPS behind a TNC: "At the TNC" asks for the position with Ctrl-E every 10 s; "HSP cable" switches between TNC and GPS
 with the DTR line, and hears no packets while it listens to the GPS.

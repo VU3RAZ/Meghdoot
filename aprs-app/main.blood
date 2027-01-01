@@ -30,6 +30,11 @@ pub enum Msg {
     ToggleGateNet
     ToggleGateAir
     FindPorts
+    FindCards
+    /// A setting of the sound modem that is being edited.
+    Snd { key: str, text: str }
+    SoundMode { word: str }
+    Tone { which: u64 }
     UsePort { path: str }
     ToggleLabels
     ToggleTrails
@@ -83,6 +88,9 @@ pub struct App {
     editing: u64
     ports: Vec<str>
     looked: bool
+    /// Sound cards to record from and to play to: name and description.
+    ears: Vec<(str, str)>
+    mouths: Vec<(str, str)>
     fix: aprs_core.Fix
     motion: aprs_core.Motion
     /// Reports sent while moving, and when the last one went out on radio.
@@ -167,7 +175,7 @@ pub fn App.new(move set: Settings, move map: MapData, move icons: Icons) -> App 
     for _ in 0..SLOTS { states.push(State { wanted: false, up: false, ready: false, text: "stopped", packets: 0 }) }
     let a = App {
         set: move set, db: aprs_core.Db.new(), map: move map, icons: move icons, tab: .Stations,
-        states: states, gate: aprs_core.Gate.new(), editing: SLOTS, ports: [], looked: false,
+        states: states, gate: aprs_core.Gate.new(), editing: SLOTS, ports: [], looked: false, ears: [], mouths: [],
         fix: aprs_core.Fix { ok: false, lat: 0.0, lon: 0.0, has_alt: false, alt_m: 0.0, sats: 0, has_speed: false, kmh: 0.0, course: 0.0, hdop: 0.0 }, motion: aprs_core.Motion.new(), reports: 0, air_at: 0, fix_at: 0, weather: "", weather_at: 0,
         note: "", now: 0, clock: "", cx: 0.0, cy: 0.0, z: 5.0, vw: 1280.0 - SIDE, vh: 800.0 - HEAD, seen: std.sync.Atomic.new(0u64), streets: Streets.new(), ask: false,
         sheets: [ui.ImageId.none(), ui.ImageId.none()], front: 0, sheet_w: 0.0, sheet_h: 0.0, wheel_at: 0, segs: [], marks: [],
@@ -499,7 +507,7 @@ fn App.start(mut a: App, i: u64, links: Vec<std.sync.Channel<Cmd>>) {
     a.begun = a.now
     let _ = links[f.slot].send(Cmd.Start { job: Job {
         proto: f.proto, serial: f.serial(), host: f.host.trim(), port: f.port.trim(), chan: (chan % 16).to_u8(), make: f.chan.trim(),
-        extra: f.extra.trim(), send: f.send, call: a.call(),
+        extra: f.extra.trim(), send: f.send, call: a.call(), snd: f.snd.clone(),
     } })
 }
 
@@ -519,7 +527,7 @@ fn App.pass_on(mut a: App, i: u64, line: [u8], links: Vec<std.sync.Channel<Cmd>>
     let me = a.call()
     let own = a.set.ifaces[i].proto
     // A text-mode TNC cannot send a packet of another station.
-    if a.set.digi != "no" && (own == .Kiss || own == .Agwpe || own == .Kernel) && a.can_send(i) {
+    if a.set.digi != "no" && (own == .Sound || own == .Kiss || own == .Agwpe || own == .Kernel) && a.can_send(i) {
         let mode = if a.set.digi == "wide" { aprs_core.DigiMode.Wide } else if a.set.digi == "fill" { aprs_core.DigiMode.FillIn } else { aprs_core.DigiMode.Own }
         if a.digi.take(line, me, mode, a.now) is .Some(p) { a.put(i, p, links) }
     }
@@ -751,7 +759,15 @@ fn App.update(mut a: App, move msg: Msg, links: Vec<std.sync.Channel<Cmd>>, even
         .ToggleGateNet => a.set.gate_net = !a.set.gate_net
         .ToggleGateAir => a.set.gate_air = !a.set.gate_air
         .FindPorts => { a.ports = serial_ports(); a.looked = true }
-        .UsePort { path } => { if a.iface(a.editing) is .Some(i) { a.set.ifaces[i].host = path } }
+        .UsePort { path } => { if a.iface(a.editing) is .Some(i) { if a.set.ifaces[i].proto == .Sound { a.set.ifaces[i].snd.ptt_port = path } else { a.set.ifaces[i].host = path } } }
+        .FindCards => { a.ears = sound_cards(false); a.mouths = sound_cards(true); if a.ears.is_empty() && a.mouths.is_empty() { a.note = "No sound card found" } }
+        .Snd { key, text } => { if a.iface(a.editing) is .Some(i) { if key == "input" { a.set.ifaces[i].host = text } else { a.set.ifaces[i].snd.put(key, text) } } }
+        .SoundMode { word } => { if a.iface(a.editing) is .Some(i) { a.set.ifaces[i].snd.choose(word) } }
+        .Tone { which } => {
+            if a.iface(a.editing) is .Some(i) {
+                if a.can_send(i) { let _ = links[a.editing].send(Cmd.Tone { which: which }) } else { a.note = "Start this interface with sending on first" }
+            }
+        }
         .Show { tab } => a.tab = tab
         .Edit { field, text } => a.edit(field, text)
         .ToggleLabels => a.labels = !a.labels
@@ -1000,6 +1016,8 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, Native, ui.WindowHost, std.tasks.PoolTasks } {
         let args = std.os.args()
         if args.len() == 2 && args[0] == "--decode" { return decode_file(args[1]) }
+        if args.len() == 3 && args[0] == "--hear" { return hear_file(args[1], args[2]) }
+        if args.len() == 4 && args[0] == "--sound" { return sound_file(args[1], args[2], args[3]) }
         let set = Settings.parse(std.sys.Fs.read_text(config_path()) ?? "")
         let map_bytes: Vec<u8> = std.sys.Fs.read("${data_dir()}/world.amap") ?? []
         let icon_bytes: Vec<u8> = std.sys.Fs.read("${data_dir()}/symbols.bin") ?? []

@@ -12,6 +12,19 @@ pub shareable extern service Native {
     /// A Windows COM port, or the number of an open file on Linux.
     fn dtr(h: u64, on: i32) -> () = "mg_dtr"
     fn run(line: [u8]) -> i32 = "mg_run"
+    /// Sound cards: "name<tab>description" in lines.
+    fn snd_list(play: i32, mut buf: [u8]) -> u64 = "mg_snd_list"
+    fn snd_open(name: [u8], play: i32, rate: u32, chans: u32) -> u64 = "mg_snd_open"
+    fn snd_read(h: u64, mut buf: [i16]) -> i64 = "mg_snd_read"
+    fn snd_write(h: u64, part: [i16]) -> i64 = "mg_snd_write"
+    fn snd_left(h: u64) -> i64 = "mg_snd_left"
+    fn snd_drop(h: u64) -> () = "mg_snd_drop"
+    fn snd_close(h: u64) -> () = "mg_snd_close"
+    /// Push-to-talk.
+    fn ptt_open(name: [u8], baud: u32) -> u64 = "mg_ptt_open"
+    fn ptt_line(h: u64, dtr: i32, on: i32) -> i32 = "mg_ptt_line"
+    fn ptt_write(h: u64, bytes: [u8]) -> i32 = "mg_ptt_write"
+    fn ptt_close(h: u64) -> () = "mg_ptt_close"
     fn app_dir(mut buf: [u8]) -> u64 = "mg_app_dir"
 }
 
@@ -47,6 +60,21 @@ pub fn com_ports() -> Vec<str> needs { Native } {
     }
     let out: Vec<str> = []
     for l in text_of(part, n).split("\n") { if !l.is_empty() { out.push(l.clone()) } }
+    out
+}
+
+/// Name and description of each sound card.
+pub fn sound_cards(play: bool) -> Vec<(str, str)> needs { Native } {
+    let part = std.buf.filled<u8>(16384, 0u8)
+    let n = {
+        let into: [u8] = std.buf.slice_mut<u8>(mut part, 0, 16384)
+        Native.snd_list(if play { 1i32 } else { 0i32 }, mut into)
+    }
+    let out: Vec<(str, str)> = []
+    for l in text_of(part, n).split("\n") {
+        let tab = std.bytes.find_byte(l, 0, l.len(), 9u8)
+        if tab < l.len() { out.push((l[0..tab].clone(), l[tab + 1..].clone())) }
+    }
     out
 }
 

@@ -2,7 +2,7 @@
 # Make dist/meghdoot_VERSION_amd64.deb and dist/Meghdoot-VERSION-linux-x86_64.tar.gz from a finished build.
 set -e
 cd "$(dirname "$(readlink -f "$0")")/.."
-V=1.2; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT; mkdir -p dist
+V=1.3; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT; mkdir -p dist
 install -Dm755 -t "$T/d/usr/lib/meghdoot" meghdoot meghdoot-ax25
 install -Dm644 -t "$T/d/usr/lib/meghdoot" .sysroot/local/lib/libwgpu_native.so
 install -Dm644 -t "$T/d/usr/share/meghdoot" data/world.amap data/symbols.bin
@@ -30,11 +30,11 @@ Maintainer: VU3RAZ <10808818+VU3RAZ@users.noreply.github.com>
 Homepage: https://github.com/VU3RAZ/Meghdoot
 Installed-Size: $(du -sk "$T/d/usr" | cut -f1)
 Depends: libc6 (>= 2.38), libgcc-s1, libwayland-client0, libxkbcommon0, libxcb1, libxcb-randr0, libharfbuzz0b, libfontconfig1, libfreetype6, libdbus-1-3, curl
-Recommends: mesa-vulkan-drivers
-Suggests: direwolf, gpsd, libcap2-bin, postgresql-client, mariadb-client
+Recommends: mesa-vulkan-drivers, libasound2t64 | libasound2
+Suggests: gpsd, libhamlib-utils, libcap2-bin, postgresql-client, mariadb-client
 Description: APRS client and iGate
  Map, stations, messages and iGate for amateur radio APRS, with APRS-IS,
- KISS, AGWPE, text-mode TNC, GPS and weather station interfaces.
+ a sound modem, KISS, AGWPE, text-mode TNC, GPS and weather station interfaces.
 X
 dpkg-deb --root-owner-group -Zxz -b "$T/d" "dist/meghdoot_${V}_amd64.deb" >/dev/null
 P="$T/Meghdoot-$V"; mkdir -p "$P/.sysroot/local/lib"

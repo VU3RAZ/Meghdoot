@@ -1,0 +1,66 @@
+namespace aprs_core
+
+// Sound files: WAV with 16 bit samples.
+
+/// Sample rate and the first channel, -1 to 1.
+pub fn wav_read(b: [u8]) -> Option<(u64, Vec<f32>)> {
+    if b.len() < 12 || cut(b, 0, 4) != "RIFF" || cut(b, 8, 12) != "WAVE" { return .None }
+    let at = 12u64
+    let rate = 0u64
+    let chans = 0u64
+    while at + 8 <= b.len() {
+        let n = le(b, at + 4, 4)
+        let name = cut(b, at, at + 4)
+        at += 8
+        if name == "fmt " && n >= 16 && at + 16 <= b.len() {
+            chans = le(b, at + 2, 2)
+            rate = le(b, at + 4, 4)
+            if le(b, at + 14, 2) != 16 || chans == 0 || chans > 8 { return .None }
+        }
+        if name == "data" {
+            if chans == 0 { return .None }
+            let out: Vec<f32> = []
+            let end = std.num.min(at + n, b.len())
+            while at + 2 * chans <= end {
+                let v = le(b, at, 2).to_i64()
+                out.push((if v > 32767 { v - 65536 } else { v }).to_f32() / 32768.0f32)
+                at += 2 * chans
+            }
+            return .Some((rate, out))
+        }
+        at += n + (n & 1)
+    }
+    .None
+}
+
+priv fn le(b: [u8], at: u64, n: u64) -> u64 {
+    let v = 0u64
+    for i in 0..n { v = v | (b[at + i].to_u64() << (8 * i)) }
+    v
+}
+
+pub fn wav_bytes(rate: u64, sound: [f32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(44 + sound.len() * 2)
+    out.push_str("RIFF")
+    out.push_u32_le((36 + sound.len() * 2).to_u32())
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16u32)
+    out.push_u16_le(1u16)
+    out.push_u16_le(1u16)
+    out.push_u32_le(rate.to_u32())
+    out.push_u32_le((rate * 2).to_u32())
+    out.push_u16_le(2u16)
+    out.push_u16_le(16u16)
+    out.push_str("data")
+    out.push_u32_le((sound.len() * 2).to_u32())
+    for x in sound { out.push_u16_le((std.f32.clamp(x, -1.0f32, 1.0f32) * 32767.0f32).round().to_i64().to_u16()) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "sound files" {
+    let b = wav_bytes(8000, [0.0f32, 0.5f32, -1.0f32])
+    let .Some((rate, s)) = wav_read(b) else { assert false; return }
+    assert rate == 8000 && s.len() == 3 && (s[1] - 0.5f32).abs() < 0.001f32 && s[2] < -0.99f32
+    assert wav_read(std.bytes.of_str("RIFFxxxxWAVEdata")) is .None
+    assert wav_read([]) is .None
+}

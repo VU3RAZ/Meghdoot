@@ -1,0 +1,684 @@
+namespace aprs_core
+
+// Sound modem: AX.25 frames to sound and back, without a TNC.
+//
+// AFSK        two tones, NRZI: 300 baud on HF, 1200 baud (Bell 202) on VHF and UHF
+// QPSK, 8PSK  a carrier of 1800 Hz with phase steps: 2400 bit/s (V.26) and 4800 bit/s (V.27)
+// FSK         scrambled base band (K9NG/G3RUH): 4800, 9600 and 19200 bit/s, needs a radio's data port
+//
+// The filter widths and clock speeds were found with Direwolf's noisy test recordings.
+//
+// Receiving runs several decoders side by side: for AFSK on neighbouring frequencies and with
+// different weights of the two tones. A frame counts when its check sum is right, and once only.
+
+@derive(Copy, Eq)
+pub enum Mod { Afsk, QpskA, QpskB, Psk8, Fsk }
+
+@derive(Copy)
+pub struct ModemSpec {
+    kind: Mod
+    /// Bits per second.
+    bps: u64
+    /// Tones in Hz; for PSK `mark` is the carrier.
+    mark: f64
+    space: f64
+    /// Samples per second of the sound card.
+    rate: u64
+    /// AFSK decoders side by side, and the distance between them in Hz.
+    decoders: u64
+    step: f64
+}
+
+/// The ways packet stations use: a word for the settings, a title, and the numbers to start from.
+pub struct ModemMode { word: str, title: str, kind: Mod, bps: u64, mark: f64, space: f64, rate: u64, decoders: u64 }
+pub fn modem_modes() -> Vec<ModemMode> {
+    [
+        ModemMode { word: "300", title: "300 AFSK, HF", kind: .Afsk, bps: 300, mark: 1600.0, space: 1800.0, rate: 48000, decoders: 7 },
+        ModemMode { word: "1200", title: "1200 AFSK, VHF/UHF", kind: .Afsk, bps: 1200, mark: 1200.0, space: 2200.0, rate: 48000, decoders: 1 },
+        ModemMode { word: "2400a", title: "2400 QPSK, V.26 A", kind: .QpskA, bps: 2400, mark: 1800.0, space: 0.0, rate: 48000, decoders: 1 },
+        ModemMode { word: "2400b", title: "2400 QPSK, V.26 B", kind: .QpskB, bps: 2400, mark: 1800.0, space: 0.0, rate: 48000, decoders: 1 },
+        ModemMode { word: "4800p", title: "4800 8PSK, V.27", kind: .Psk8, bps: 4800, mark: 1800.0, space: 0.0, rate: 48000, decoders: 1 },
+        ModemMode { word: "4800", title: "4800 G3RUH", kind: .Fsk, bps: 4800, mark: 0.0, space: 0.0, rate: 48000, decoders: 1 },
+        ModemMode { word: "9600", title: "9600 G3RUH", kind: .Fsk, bps: 9600, mark: 0.0, space: 0.0, rate: 48000, decoders: 1 },
+        ModemMode { word: "19200", title: "19200 G3RUH", kind: .Fsk, bps: 19200, mark: 0.0, space: 0.0, rate: 96000, decoders: 1 },
+    ]
+}
+pub fn modem_mode(word: str) -> Option<ModemMode> {
+    for m in modem_modes() { if m.word == word { return .Some(ModemMode { word: m.word.clone(), title: m.title.clone(), kind: m.kind, bps: m.bps, mark: m.mark, space: m.space, rate: m.rate, decoders: m.decoders }) } }
+    .None
+}
+
+const TAU: f64 = 6.283185307179586
+
+/// What is wrong with the numbers; empty when they can be used.
+pub fn ModemSpec.fault(s: ModemSpec) -> str {
+    if s.rate < 8000 || s.rate > 192000 { return "sample rate must be 8000 to 192000" }
+    if s.bps < 50 || s.bps > 38400 { return "speed must be 50 to 38400 bit/s" }
+    let half = s.rate.to_f64() / 2.0
+    match s.kind {
+        .Afsk => {
+            if s.decoders == 0 || s.decoders > 15 { return "decoders must be 1 to 15" }
+            let edge = s.step.abs() * ((s.decoders - 1) / 2).to_f64()
+            let low = std.num.min(s.mark, s.space) - edge
+            let high = std.num.max(s.mark, s.space) + edge
+            // Written so that what is no number is refused, too.
+            if !(s.mark >= 100.0) || !(s.space >= 100.0) || !(edge >= 0.0) || !(low >= 100.0) || !(high <= half * 0.9) { return "tones must be between 100 Hz and ${(half * 0.9).to_u64()} Hz" }
+            if (s.mark - s.space).abs() < s.bps.to_f64() * 0.4 { return "the tones are too close for this speed" }
+            if s.bps.to_f64() > low * 2.0 || s.bps * 8 > s.rate { return "the speed is too high for these tones" }
+        }
+        .QpskA | .QpskB | .Psk8 => {
+            let sym = s.symbols()
+            if !(s.mark - sym / 2.0 >= 100.0) || !(s.mark + sym / 2.0 <= half * 0.9) || sym * 6.0 > s.rate.to_f64() { return "the speed does not fit this carrier and sample rate" }
+        }
+        .Fsk => if s.bps * 4 > s.rate { return "this speed needs a sample rate of ${s.bps * 5} or more" }
+    }
+    ""
+}
+
+/// Symbols per second.
+fn ModemSpec.symbols(s: ModemSpec) -> f64 {
+    let b = s.bps.to_f64()
+    match s.kind { .QpskA | .QpskB => b / 2.0, .Psk8 => b / 3.0, _ => b }
+}
+
+// ---- Frames and bits ----
+
+/// The check sum at the end of each frame (CRC-16/X.25).
+pub fn fcs(b: [u8]) -> u16 {
+    let c = 0xFFFFu32
+    for x in b {
+        c ^= x.to_u32()
+        for _ in 0..8u64 { c = if c & 1u32 != 0u32 { (c >> 1) ^ 0x8408u32 } else { c >> 1 } }
+    }
+    (c ^ 0xFFFFu32).to_u16()
+}
+
+/// Line bits for a transmission: flags for `lead` bits, the frames, flags for `tail` bits. NRZI.
+priv fn line_bits(frames: Vec<Vec<u8>>, lead: u64, tail: u64) -> Vec<bool> {
+    let out: Vec<bool> = []
+    let level = false
+    let plain: Vec<bool> = []
+    for _ in 0..lead / 8 + 1 { put_flag(mut plain) }
+    for f in frames {
+        let sum = fcs(f)
+        let ones = 0u64
+        for i in 0..f.len() + 2 {
+            let x = if i < f.len() { f[i].to_u32() } else if i == f.len() { sum.to_u32() & 255u32 } else { sum.to_u32() >> 8 }
+            for k in 0..8u32 {
+                let bit = (x >> k) & 1u32 == 1u32
+                plain.push(bit)
+                ones = if bit { ones + 1 } else { 0 }
+                if ones == 5 { plain.push(false); ones = 0 }
+            }
+        }
+        put_flag(mut plain)
+    }
+    for _ in 0..tail / 8 + 1 { put_flag(mut plain) }
+    // A zero is a change, a one is none.
+    for b in plain { if !b { level = !level }; out.push(level) }
+    out
+}
+priv fn put_flag(mut out: Vec<bool>) { for k in 0..8u32 { out.push((0x7Eu32 >> k) & 1u32 == 1u32) } }
+
+/// Finds frames in a stream of line bits.
+struct Hdlc { last: bool, reg: u32, acc: u32, bits: u64, open: bool, buf: Vec<u8> }
+fn Hdlc.new() -> Hdlc { Hdlc { last: false, reg: 0u32, acc: 0u32, bits: 0, open: false, buf: [] } }
+
+/// Takes one line bit; gives a frame, without its check sum, when this bit ended a good one.
+fn Hdlc.take(mut h: Hdlc, level: bool) -> Option<Vec<u8>> {
+    let bit = level == h.last
+    h.last = level
+    h.reg = (h.reg >> 1) | (if bit { 0x80u32 } else { 0u32 })
+    if h.reg == 0x7Eu32 {
+        let out: Vec<u8> = []
+        let n = h.buf.len()
+        // Seven bits of this flag have been counted already. Two addresses, control and sum are 17 bytes.
+        if h.open && h.bits == 7 && n >= 17 {
+            let sum = fcs(h.buf.view_of()[0..n - 2])
+            if (sum & 255u16).to_u8() == h.buf[n - 2] && (sum >> 8).to_u8() == h.buf[n - 1] { for c in h.buf.view_of()[0..n - 2] { out.push(c) } }
+        }
+        h.open = true
+        h.bits = 0
+        h.buf.clear()
+        return if out.is_empty() { .None } else { .Some(out) }
+    }
+    // Seven ones in a row are in no frame.
+    if h.reg & 0xFEu32 == 0xFEu32 { h.open = false }
+    // A zero after five ones is stuffing.
+    if !h.open || h.reg & 0xFCu32 == 0x7Cu32 { return .None }
+    h.acc = (h.acc >> 1) | (if bit { 0x80u32 } else { 0u32 })
+    h.bits += 1
+    if h.bits == 8 {
+        h.bits = 0
+        h.buf.push(h.acc.to_u8())
+        if h.buf.len() > MAX_FRAME + 2 { h.open = false }
+    }
+    .None
+}
+
+// ---- Filters ----
+
+struct Fir { taps: Vec<f32>, hist: Vec<f32>, at: u64 }
+
+fn Fir.new(taps: Vec<f32>) -> Fir {
+    // Full blocks of eight for the vector unit.
+    let t = taps.clone()
+    while t.len() % 8 != 0 { t.push(0.0f32) }
+    let n = t.len()
+    Fir { taps: move t, hist: Vec.filled<f32>(2 * n, 0.0f32), at: 0 }
+}
+
+fn Fir.put(mut f: Fir, x: f32) {
+    let n = f.taps.len()
+    f.at = if f.at == 0 { n - 1 } else { f.at - 1 }
+    f.hist[f.at] = x
+    f.hist[f.at + n] = x
+}
+
+fn Fir.out(f: Fir) -> f32 {
+    let sum = std.simd.f32x8.splat(0.0f32)
+    let i = 0u64
+    let taps: [f32] = f.taps
+    let hist: [f32] = f.hist
+    while i < taps.len() {
+        sum = std.simd.f32x8.add(sum, std.simd.f32x8.mul(std.simd.f32x8.load_slice(taps, i), std.simd.f32x8.load_slice(hist, f.at + i)))
+        i += 8
+    }
+    std.simd.f32x8.reduce_add(sum)
+}
+
+fn Fir.run(mut f: Fir, x: f32) -> f32 { f.put(x); f.out() }
+
+/// Low pass: a windowed sinc of `n` points, `cut` as a part of the sample rate. Sum of the points is 1.
+priv fn low_pass(n: u64, cut: f64) -> Vec<f32> {
+    let w: Vec<f64> = []
+    let sum = 0.0
+    for i in 0..n {
+        let t = i.to_f64() - (n - 1).to_f64() / 2.0
+        let sinc = if t.abs() < 0.000001 { 2.0 * cut } else { std.f64.sin(TAU * cut * t) / (TAU / 2.0 * t) }
+        let v = sinc * (0.54 + 0.46 * std.f64.cos(TAU * t / n.to_f64()))
+        w.push(v)
+        sum += v
+    }
+    w.map { v => (v / sum).to_f32() }
+}
+
+/// A raised half wave of `n` points, to weigh one tone.
+priv fn bump(n: u64, flat: f64) -> Vec<f32> {
+    let w: Vec<f64> = []
+    let sum = 0.0
+    for i in 0..n {
+        let t = i.to_f64() - (n - 1).to_f64() / 2.0
+        let v = flat + (1.0 - flat) * std.f64.cos(TAU / 2.0 * t / (n + 1).to_f64())
+        w.push(v)
+        sum += v
+    }
+    w.map { v => (v / sum).to_f32() }
+}
+
+/// A turning pointer: the local oscillator.
+struct Osc { c: f64, s: f64, dc: f64, ds: f64 }
+fn Osc.new(hz: f64, rate: f64) -> Osc { Osc { c: 1.0, s: 0.0, dc: std.f64.cos(TAU * hz / rate), ds: std.f64.sin(TAU * hz / rate) } }
+fn Osc.turn(mut o: Osc) {
+    let c = o.c * o.dc - o.s * o.ds
+    let s = o.c * o.ds + o.s * o.dc
+    // Keeps the length at 1.
+    let g = 1.5 - 0.5 * (c * c + s * s)
+    o.c = c * g
+    o.s = s * g
+}
+
+// ---- Receiving ----
+
+/// Follows the top and the bottom of a signal and brings it to -0.5 to 0.5.
+struct Agc { top: f32, low: f32, up: f32, down: f32 }
+fn Agc.new(up: f64, down: f64) -> Agc { Agc { top: 0.0f32, low: 0.0f32, up: up.to_f32(), down: down.to_f32() } }
+fn Agc.run(mut a: Agc, x: f32) -> f32 {
+    a.top += (x - a.top) * (if x > a.top { a.up } else { a.down })
+    a.low += (x - a.low) * (if x < a.low { a.up } else { a.down })
+    let d = a.top - a.low
+    if d > 0.0000001f32 { std.f32.clamp((x - (a.top + a.low) * 0.5f32) / d, -1.0f32, 1.0f32) } else { 0.0f32 }
+}
+
+/// Finds the symbol clock in the zero crossings and looks at the middle of each symbol.
+struct Slicer { at: f32, prev: f32, marks: u32, quiet: u64, busy: bool, scramble: u32, hdlc: Hdlc, offset: f64, calm: f32, hasty: f32 }
+/// `calm` and `hasty`: how far the clock follows one crossing, with and without a signal.
+fn Slicer.new(offset: f64, calm: f32, hasty: f32) -> Slicer { Slicer { calm: calm, hasty: hasty, at: 0.0f32, prev: 0.0f32, marks: 0u32, quiet: 0, busy: false, scramble: 0u32, hdlc: Hdlc.new(), offset: offset } }
+
+/// One more crossing was where it should be, or was not.
+fn Slicer.judge(mut s: Slicer, good: bool) {
+    s.marks = (s.marks << 1) | (if good { 1u32 } else { 0u32 })
+    let n = 0u64
+    let m = s.marks
+    while m != 0u32 { m = m & (m - 1u32); n += 1 }
+    if n >= 26 { s.busy = true } else if n <= 18 { s.busy = false }
+}
+
+/// Takes a sample, `dp` symbols after the last; gives the level in the middle of a symbol.
+fn Slicer.step(mut s: Slicer, v: f32, dp: f32) -> Option<bool> {
+    let from = s.at
+    let old = s.prev
+    s.prev = v
+    s.at += dp
+    let out: Option<bool> = .None
+    if from < 0.5f32 && s.at >= 0.5f32 {
+        out = .Some(old + (v - old) * ((0.5f32 - from) / dp) > 0.0f32)
+        s.quiet += 1
+        // Frames and flags change at least every seven symbols.
+        if s.quiet > 10 { s.marks = 0u32; s.busy = false }
+    }
+    if old > 0.0f32 && v <= 0.0f32 || old <= 0.0f32 && v > 0.0f32 {
+        // Crossings belong at 0 (or 1, which is the same).
+        let e = from + dp * (old / (old - v))
+        if e > 0.5f32 { e -= 1.0f32 }
+        s.judge(e.abs() < 0.16f32)
+        s.quiet = 0
+        s.at -= e * (if s.busy { s.calm } else { s.hasty })
+    }
+    if s.at >= 1.0f32 { s.at -= 1.0f32 }
+    out
+}
+
+/// One AFSK decoder: the strength of each tone, then several slicers with their own weights.
+struct Pair { m: Osc, s: Osc, mi: Fir, mq: Fir, si: Fir, sq: Fir, ma: Agc, sa: Agc, from: u64 }
+
+/// Weights of the second tone: radios and their filters often favour one.
+const WEIGHTS: [f32; 5] = [0.4f32, 0.65f32, 1.0f32, 1.6f32, 2.5f32]
+
+struct Psk { osc: Osc, i: Fir, q: Fir, zi: Vec<f32>, zq: Vec<f32>, n: u64, at: f64, last: (f64, f64), mid: (f64, f64), have_mid: bool, power: f64, fit: f64, busy: bool, hdlc: Hdlc }
+
+pub struct Caught {
+    frame: Vec<u8>
+    /// How far the sender's tones were from ours, as well as the decoders can tell.
+    off_hz: f64
+    /// Decoders that read it.
+    by: u64
+}
+
+struct Pending { frame: Vec<u8>, sum: f64, by: u64, until: u64 }
+
+pub struct Modem {
+    spec: ModemSpec
+    /// Every so many samples of the card make one of ours.
+    thin: u64
+    skip: u64
+    fs: f64
+    front: Fir
+    pairs: Vec<Pair>
+    slicers: Vec<Slicer>
+    psk: Psk
+    base: Fir
+    base_agc: Agc
+    now: u64
+    wait: Vec<Pending>
+    /// Highest sample since the last look, and the sum of squares.
+    peak: f32
+    sum: f64
+    count: u64
+}
+
+/// The spec must be without fault.
+pub fn Modem.new(spec: ModemSpec) -> Modem {
+    assert spec.fault().is_empty()
+    let sym = spec.symbols()
+    let top = match spec.kind { .Afsk => std.num.max(spec.mark, spec.space) + spec.step.abs() * ((spec.decoders - 1) / 2).to_f64() + sym, .Fsk => spec.rate.to_f64(), _ => spec.mark + sym }
+    let need = std.num.max(16.0 * sym, 4.0 * top)
+    let thin = std.num.max((spec.rate.to_f64() / need).to_u64(), 1)
+    let fs = spec.rate.to_f64() / thin.to_f64()
+    let len = fs / sym
+    let pairs: Vec<Pair> = []
+    let slicers: Vec<Slicer> = []
+    let psk = Psk.new(spec.mark, fs, len)
+    match spec.kind {
+        .Afsk => {
+            let w = bump((len * 1.6).round().to_u64(), 0.3)
+            for k in 0..spec.decoders {
+                let off = (k.to_f64() - ((spec.decoders - 1) / 2).to_f64()) * spec.step
+                pairs.push(Pair { m: Osc.new(spec.mark + off, fs), s: Osc.new(spec.space + off, fs), mi: Fir.new(w), mq: Fir.new(w), si: Fir.new(w), sq: Fir.new(w),
+                    ma: Agc.new(0.5, 0.05 / len), sa: Agc.new(0.5, 0.05 / len), from: slicers.len() })
+                for _ in 0..WEIGHTS.len() + 1 { slicers.push(Slicer.new(off, 0.1f32, 0.3f32)) }
+            }
+        }
+        .QpskA | .QpskB | .Psk8 => {}
+        // Three thresholds, for radios that shift the middle.
+        .Fsk => for _ in 0..3u64 { slicers.push(Slicer.new(0.0, 0.03f32, 0.2f32)) }
+    }
+    let front: Vec<f32> = if thin > 1 { low_pass(thin * 12 + 1, 0.5 / thin.to_f64()) } else { [1.0f32] }
+    Modem {
+        spec: spec, thin: thin, skip: 0, fs: fs, front: Fir.new(front), pairs: pairs, slicers: slicers, psk: psk,
+        base: Fir.new(low_pass((len * 2.2).round().to_u64() | 1, 0.85 / len)), base_agc: Agc.new(0.002, 0.002 / len), now: 0, wait: [], peak: 0.0f32, sum: 0.0, count: 0,
+    }
+}
+
+/// Whether somebody seems to be sending.
+pub fn Modem.busy(m: Modem) -> bool {
+    m.psk.busy || m.slicers.any({ s => s.busy })
+}
+
+/// Peak and average of the sound since the last call, 1 for full scale.
+pub fn Modem.level(mut m: Modem) -> (f64, f64) {
+    let out = (m.peak.to_f64(), if m.count > 0 { std.f64.sqrt(m.sum / m.count.to_f64()) } else { 0.0 })
+    m.peak = 0.0f32
+    m.sum = 0.0
+    m.count = 0
+    out
+}
+
+fn Modem.note(mut m: Modem, move f: Vec<u8>, off: f64) {
+    for i in 0..m.wait.len() {
+        if m.wait[i].frame == f { m.wait[i].by += 1; m.wait[i].sum += off; return }
+    }
+    // The other decoders get the time of 30 symbols to agree; no second frame fits into that.
+    m.wait.push(Pending { frame: move f, sum: off, by: 1, until: m.now + (30.0 * m.fs / m.spec.symbols()).to_u64() })
+}
+
+/// Takes sound, -1 to 1, and gives the frames that were complete in it.
+pub fn Modem.hear(mut m: Modem, sound: [f32]) -> Vec<Caught> {
+    let out: Vec<Caught> = []
+    let dp = (m.spec.symbols() / m.fs).to_f32()
+    for x in sound {
+        if x.abs() > m.peak { m.peak = x.abs() }
+        m.sum += (x * x).to_f64()
+        m.count += 1
+        m.front.put(x)
+        m.skip += 1
+        if m.skip < m.thin { continue }
+        m.skip = 0
+        m.now += 1
+        let v = if m.thin > 1 { m.front.out() } else { x }
+        match m.spec.kind {
+            .Afsk => m.afsk(v, dp)
+            .Fsk => m.fsk(v, dp)
+            _ => m.phase(v)
+        }
+        while !m.wait.is_empty() && m.now >= m.wait[0].until {
+            out.push(Caught { frame: m.wait[0].frame.clone(), off_hz: m.wait[0].sum / m.wait[0].by.to_f64(), by: m.wait[0].by })
+            m.wait.drop_front(1)
+        }
+    }
+    out
+}
+
+fn Modem.afsk(mut m: Modem, v: f32, dp: f32) {
+    for k in 0..m.pairs.len() {
+        m.pairs[k].m.turn()
+        m.pairs[k].s.turn()
+        let mi = m.pairs[k].mi.run(v * m.pairs[k].m.c.to_f32())
+        let mq = m.pairs[k].mq.run(v * m.pairs[k].m.s.to_f32())
+        let si = m.pairs[k].si.run(v * m.pairs[k].s.c.to_f32())
+        let sq = m.pairs[k].sq.run(v * m.pairs[k].s.s.to_f32())
+        let a = std.f32.sqrt(mi * mi + mq * mq)
+        let b = std.f32.sqrt(si * si + sq * sq)
+        let even = m.pairs[k].ma.run(a) - m.pairs[k].sa.run(b)
+        let from = m.pairs[k].from
+        for w in 0..WEIGHTS.len() + 1 {
+            let x = if w == WEIGHTS.len() { even } else { a - b * WEIGHTS[w] }
+            if m.slicers[from + w].step(x, dp) is .Some(level) {
+                if m.slicers[from + w].hdlc.take(level) is .Some(f) { let off = m.slicers[from + w].offset; m.note(f, off) }
+            }
+        }
+    }
+}
+
+fn Modem.fsk(mut m: Modem, v: f32, dp: f32) {
+    let x = m.base_agc.run(m.base.run(v))
+    for k in 0..m.slicers.len() {
+        if m.slicers[k].step(x + (k.to_f32() - 1.0f32) * 0.07f32, dp) is .Some(level) {
+            let bit = if level { 1u32 } else { 0u32 }
+            let r = m.slicers[k].scramble
+            m.slicers[k].scramble = (r << 1) | bit
+            let plain = (bit ^ (r >> 11) ^ (r >> 16)) & 1u32 == 1u32
+            if m.slicers[k].hdlc.take(plain) is .Some(f) { m.note(f, 0.0) }
+        }
+    }
+}
+
+fn Psk.new(hz: f64, fs: f64, len: f64) -> Psk {
+    let w = bump(std.num.max(len.round().to_u64(), 1), 0.2)
+    let hist = (len * 2.0).to_u64() + 4
+    Psk { osc: Osc.new(hz, fs), i: Fir.new(w), q: Fir.new(w), zi: Vec.filled<f32>(hist, 0.0f32), zq: Vec.filled<f32>(hist, 0.0f32),
+        n: 0, at: 0.0, last: (0.0, 0.0), mid: (0.0, 0.0), have_mid: false, power: 0.0, fit: 0.0, busy: false, hdlc: Hdlc.new() }
+}
+
+/// The filtered signal `back` samples ago.
+fn Psk.past(p: Psk, back: f64) -> (f64, f64) {
+    let n = p.zi.len()
+    let whole = back.to_u64()
+    let part = back - whole.to_f64()
+    let a = (p.n + n - whole) % n
+    let b = (a + n - 1) % n
+    (p.zi[a].to_f64() * (1.0 - part) + p.zi[b].to_f64() * part, p.zq[a].to_f64() * (1.0 - part) + p.zq[b].to_f64() * part)
+}
+
+/// Order of the phase steps, and the bits each stands for.
+const GRAY4: [u32; 4] = [0u32, 1u32, 3u32, 2u32]
+const GRAY8: [u32; 8] = [1u32, 0u32, 2u32, 3u32, 7u32, 6u32, 4u32, 5u32]
+
+fn Modem.phase(mut m: Modem, v: f32) {
+    let len = m.fs / m.spec.symbols()
+    let kind = m.spec.kind
+    for f in m.psk.step(v, kind, len) { m.note(f.clone(), 0.0) }
+}
+
+fn Psk.step(mut p: Psk, v: f32, kind: Mod, len: f64) -> Vec<Vec<u8>> {
+    let ready: Vec<Vec<u8>> = []
+    p.osc.turn()
+    p.n = (p.n + 1) % p.zi.len()
+    let n = p.n
+    p.zi[n] = p.i.run(v * p.osc.c.to_f32())
+    p.zq[n] = p.q.run(-v * p.osc.s.to_f32())
+    p.at += 1.0
+    if !p.have_mid && p.at >= len / 2.0 { p.mid = p.past(p.at - len / 2.0); p.have_mid = true }
+    if p.at >= len {
+        p.at -= len
+        p.have_mid = false
+        let z = p.past(p.at)
+        let (li, lq) = p.last
+        p.last = z
+        let e2 = z.0 * z.0 + z.1 * z.1
+        p.power += (e2 - p.power) * 0.1
+        // Gardner: the point half way between two symbols says whether we are early or late.
+        if p.power > 0.0000000001 {
+            let late = ((z.0 - li) * p.mid.0 + (z.1 - lq) * p.mid.1) / p.power
+            p.at += std.f64.clamp(late, -1.0, 1.0) * len * (if p.busy { 0.04 } else { 0.12 })
+        }
+        let turn = std.f64.atan2(z.1 * li - z.0 * lq, z.0 * li + z.1 * lq) / TAU
+        let (steps, first, width): (f64, f64, u32) = match kind { .QpskA => (4.0, 0.0, 2u32), .QpskB => (4.0, 0.125, 2u32), _ => (8.0, 0.0, 3u32) }
+        let exact = (turn - first + 2.0) * steps
+        let near = exact.round()
+        p.fit += ((if p.power > 0.0000000001 { std.f64.cos(TAU * (exact - near)) } else { -1.0 }) - p.fit) * 0.06
+        if p.fit > 0.62 { p.busy = true } else if p.fit < 0.35 { p.busy = false }
+        let k = near.to_u64() % steps.to_u64()
+        let word = if width == 2u32 { GRAY4[k] } else { GRAY8[k] }
+        for b in 0..width {
+            if p.hdlc.take((word >> (width - 1u32 - b)) & 1u32 == 1u32) is .Some(f) { ready.push(f) }
+        }
+    }
+    ready
+}
+
+// ---- Sending ----
+
+/// Sound for a transmission, at most 1 high. `lead` and `tail` are in milliseconds. `tilt` in dB makes the
+/// second AFSK tone louder.
+pub fn modulate(s: ModemSpec, frames: Vec<Vec<u8>>, lead: u64, tail: u64, tilt: f64) -> Vec<f32> {
+    assert s.fault().is_empty()
+    let ms = s.bps.to_f64() / 1000.0
+    let bits = line_bits(frames, (lead.to_f64() * ms).to_u64(), (tail.to_f64() * ms).to_u64())
+    match s.kind { .Afsk => tones_of(s, bits, tilt), .Fsk => base_band(s, bits), _ => phases_of(s, bits) }
+}
+
+priv fn tones_of(s: ModemSpec, bits: Vec<bool>, tilt: f64) -> Vec<f32> {
+    let len = s.rate.to_f64() / s.bps.to_f64()
+    let total = (bits.len().to_f64() * len).to_u64()
+    let out: Vec<f32> = Vec.with_capacity<f32>(total)
+    let gain = std.f64.exp(std.f64.clamp(tilt, -12.0, 12.0) * 0.1151292546)
+    let (gm, gs): (f64, f64) = if gain > 1.0 { (1.0 / gain, 1.0) } else { (1.0, gain) }
+    let phase = 0.0
+    for i in 0..total {
+        let k = std.num.min((i.to_f64() / len).to_u64(), bits.len() - 1)
+        let mark = bits[k]
+        phase += (if mark { s.mark } else { s.space }) / s.rate.to_f64()
+        if phase >= 1.0 { phase -= 1.0 }
+        out.push((std.f64.sin(TAU * phase) * (if mark { gm } else { gs })).to_f32())
+    }
+    out
+}
+
+/// Scrambled bits, rounded so that they fit the channel.
+priv fn base_band(s: ModemSpec, bits: Vec<bool>) -> Vec<f32> {
+    let len = s.rate.to_f64() / s.bps.to_f64()
+    let reg = 0u32
+    let level: Vec<f64> = []
+    for b in bits {
+        let x = ((if b { 1u32 } else { 0u32 }) ^ (reg >> 11) ^ (reg >> 16)) & 1u32
+        reg = (reg << 1) | x
+        level.push(if x == 1u32 { 1.0 } else { -1.0 })
+    }
+    shaped(level, len, 0.5, 0.72)
+}
+
+/// Lays a raised cosine pulse over each value, `len` samples apart.
+priv fn shaped(v: Vec<f64>, len: f64, roll: f64, gain: f64) -> Vec<f32> {
+    let total = (v.len().to_f64() * len).to_u64()
+    let out: Vec<f32> = Vec.with_capacity<f32>(total)
+    for i in 0..total {
+        let t = i.to_f64() / len - 0.5
+        let mid = t.floor().to_i64()
+        let sum = 0.0
+        for k in mid - 3..mid + 5 {
+            if k >= 0 && k.to_u64() < v.len() { sum += v[k.to_u64()] * raised(t - k.to_f64(), roll) }
+        }
+        out.push(std.f64.clamp(sum * gain, -1.0, 1.0).to_f32())
+    }
+    out
+}
+
+priv fn raised(t: f64, roll: f64) -> f64 {
+    if t.abs() < 0.000001 { return 1.0 }
+    let d = 1.0 - 4.0 * roll * roll * t * t
+    let pi = TAU / 2.0
+    if d.abs() < 0.000001 { return pi / 4.0 * std.f64.sin(pi / (2.0 * roll)) / (pi / (2.0 * roll)) }
+    std.f64.sin(pi * t) / (pi * t) * std.f64.cos(pi * roll * t) / d
+}
+
+priv fn phases_of(s: ModemSpec, bits: Vec<bool>) -> Vec<f32> {
+    let width = if s.kind == .Psk8 { 3u64 } else { 2u64 }
+    let len = s.rate.to_f64() / s.symbols()
+    let phase = 0.0
+    let i: Vec<f64> = []
+    let q: Vec<f64> = []
+    let at = 0u64
+    while at + width <= bits.len() {
+        let word = 0u32
+        for k in 0..width { word = (word << 1) | (if bits[at + k] { 1u32 } else { 0u32 }) }
+        at += width
+        let n = 0u64
+        if width == 2 { while GRAY4[n] != word { n += 1 } } else { while GRAY8[n] != word { n += 1 } }
+        phase += if width == 2 { n.to_f64() / 4.0 + (if s.kind == .QpskB { 0.125 } else { 0.0 }) } else { n.to_f64() / 8.0 }
+        phase -= phase.floor()
+        i.push(std.f64.cos(TAU * phase))
+        q.push(std.f64.sin(TAU * phase))
+    }
+    let a = shaped(i, len, 0.9, 0.7)
+    let b = shaped(q, len, 0.9, 0.7)
+    let o = Osc.new(s.mark, s.rate.to_f64())
+    let out: Vec<f32> = Vec.with_capacity<f32>(a.len())
+    for k in 0..a.len() {
+        o.turn()
+        out.push(std.f64.clamp(a[k].to_f64() * o.c - b[k].to_f64() * o.s, -1.0, 1.0).to_f32())
+    }
+    out
+}
+
+/// A steady tone, or both tones in turn, to set the level. The scrambled mode sends its flags.
+pub fn test_sound(s: ModemSpec, which: u64, ms: u64, tilt: f64) -> Vec<f32> {
+    assert s.fault().is_empty()
+    if s.kind != .Afsk { return modulate(s, [], ms, 0, tilt) }
+    let n = ms * s.bps / 1000
+    let bits: Vec<bool> = []
+    for i in 0..n + 1 { bits.push(if which == 0 { true } else if which == 1 { false } else { i % 2 == 0 }) }
+    tones_of(s, bits, tilt)
+}
+
+// ---- Tests ----
+
+priv fn spec_of(kind: Mod, bps: u64, rate: u64) -> ModemSpec {
+    let (a, b): (f64, f64) = if kind != .Afsk { (1800.0, 0.0) } else if bps == 300 { (1600.0, 1800.0) } else { (1200.0, 2200.0) }
+    ModemSpec { kind: kind, bps: bps, mark: a, space: b, rate: rate, decoders: if bps == 300 { 7 } else { 1 }, step: 30.0 }
+}
+
+priv fn noise(mut r: u64) -> f32 {
+    let sum = 0.0
+    for _ in 0..6u64 {
+        r = r ^ ((r & 0x7FFFFFFFFFFu64) << 13)
+        r = r ^ (r >> 7)
+        r = r ^ ((r & 0x7FFFFFFFFFFu64) << 17)
+        sum += (r % 65536).to_f64() / 65536.0 - 0.5
+    }
+    (sum * 1.41).to_f32()
+}
+
+priv fn some_frames(n: u64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for i in 0..n { out.push(line_to_frame(std.bytes.of_str("VU3RAZ-${i % 15 + 1}>APZBLD,WIDE1-1:>number ${i} ~~~\u{7f}\u{7f}~~ of the test, with some length")) ?? []) }
+    out
+}
+
+test "the check sum" { assert fcs(std.bytes.of_str("123456789")) == 0x906Eu16 }
+
+test "every kind of sound is read back" {
+    for (kind, bps, rate) in [(Mod.Afsk, 300u64, 48000u64), (Mod.Afsk, 300, 44100), (Mod.Afsk, 300, 8000), (Mod.Afsk, 1200, 48000), (Mod.Afsk, 1200, 44100), (Mod.Afsk, 1200, 11025),
+        (Mod.QpskA, 2400, 48000), (Mod.QpskB, 2400, 44100), (Mod.Psk8, 4800, 48000), (Mod.Psk8, 4800, 44100), (Mod.Fsk, 4800, 48000), (Mod.Fsk, 9600, 48000), (Mod.Fsk, 9600, 44100), (Mod.Fsk, 19200, 96000)] {
+        let s = spec_of(kind, bps, rate)
+        assert s.fault() == ""
+        let want = some_frames(3)
+        let sound = modulate(s, want, 300, 50, 0.0)
+        for _ in 0..rate / 4 { sound.push(0.0f32) }
+        let m = Modem.new(s)
+        let got: Vec<Caught> = []
+        let seen = false
+        let at = 0u64
+        // In the pieces a sound card delivers.
+        while at < sound.len() {
+            let end = std.num.min(at + 960, sound.len())
+            let part: [f32] = sound
+            for h in m.hear(part[at..end]) { got.push(Caught { frame: h.frame.clone(), off_hz: h.off_hz, by: h.by }) }
+            if m.busy() { seen = true }
+            at = end
+        }
+        dbg("${bps} ${rate}: ${got.len()} ${seen} ${m.busy()}")
+        assert got.len() == 3 && seen && !m.busy()
+        for i in 0..3u64 { assert got[i].frame == want[i] }
+    }
+}
+
+test "noise is no signal and gives no frames" {
+    for (kind, bps, rate) in [(Mod.Afsk, 300u64, 48000u64), (Mod.Afsk, 1200, 48000), (Mod.QpskB, 2400, 48000), (Mod.Psk8, 4800, 48000), (Mod.Fsk, 9600, 48000)] {
+        let m = Modem.new(spec_of(kind, bps, rate))
+        let r = 88172645463325252u64
+        let busy = 0u64
+        for _ in 0..500u64 {
+            let part: Vec<f32> = []
+            for _ in 0..960u64 { part.push(noise(mut r) * 0.3f32) }
+            assert m.hear(part).is_empty()
+            if m.busy() { busy += 1 }
+        }
+        dbg("${bps}: ${busy}")
+        assert busy < 25
+    }
+}
+
+test "numbers that cannot work are refused" {
+    let s = spec_of(.Afsk, 1200, 48000)
+    assert s.fault() == ""
+    assert !(ModemSpec { space: 1250.0, ..s }.fault().is_empty())
+    assert !(ModemSpec { space: 30000.0, ..s }.fault().is_empty())
+    assert !(ModemSpec { mark: 0.0 / 0.0, ..s }.fault().is_empty())
+    assert !(ModemSpec { bps: 0, ..s }.fault().is_empty())
+    assert !(ModemSpec { decoders: 0, ..s }.fault().is_empty())
+    assert !(ModemSpec { rate: 0, ..s }.fault().is_empty())
+    assert !spec_of(.Fsk, 9600, 22050).fault().is_empty()
+    assert !spec_of(.Fsk, 19200, 48000).fault().is_empty()
+    assert ModemSpec { mark: 2110.0, space: 2310.0, bps: 300, ..s }.fault() == ""
+}

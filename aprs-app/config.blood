@@ -3,20 +3,20 @@ namespace aprs_app
 // Settings, kept as "name=value" lines in ~/.config/meghdoot.conf
 
 @derive(Copy, Eq)
-pub enum Proto { Internet, Kiss, Agwpe, Text, Kernel, Gps, Weather }
+pub enum Proto { Internet, Sound, Kiss, Agwpe, Text, Kernel, Gps, Weather }
 
 pub fn Proto.title(p: Proto) -> str {
-    match p { .Internet => "APRS-IS (internet)", .Kiss => "KISS TNC", .Agwpe => "AGWPE", .Text => "Text-mode TNC", .Kernel => "Linux AX.25", .Gps => "GPS", .Weather => "Weather station" }
+    match p { .Internet => "APRS-IS (internet)", .Sound => "Sound modem", .Kiss => "KISS TNC", .Agwpe => "AGWPE", .Text => "Text-mode TNC", .Kernel => "Linux AX.25", .Gps => "GPS", .Weather => "Weather station" }
 }
 fn Proto.word(p: Proto) -> str {
-    match p { .Internet => "internet", .Kiss => "kiss", .Agwpe => "agwpe", .Text => "text", .Kernel => "ax25", .Gps => "gps", .Weather => "weather" }
+    match p { .Internet => "internet", .Sound => "sound", .Kiss => "kiss", .Agwpe => "agwpe", .Text => "text", .Kernel => "ax25", .Gps => "gps", .Weather => "weather" }
 }
 fn proto_of(w: str) -> Option<Proto> {
-    for p in [Proto.Internet, Proto.Kiss, Proto.Agwpe, Proto.Text, Proto.Kernel, Proto.Gps, Proto.Weather] { if p.word() == w { return .Some(p) } }
+    for p in [Proto.Internet, Proto.Sound, Proto.Kiss, Proto.Agwpe, Proto.Text, Proto.Kernel, Proto.Gps, Proto.Weather] { if p.word() == w { return .Some(p) } }
     .None
 }
 /// Whether packets go to and come from the air.
-pub fn Proto.radio(p: Proto) -> bool { p == .Kiss || p == .Agwpe || p == .Text || p == .Kernel }
+pub fn Proto.radio(p: Proto) -> bool { p == .Sound || p == .Kiss || p == .Agwpe || p == .Text || p == .Kernel }
 
 /// How many interfaces there can be.
 pub const SLOTS: u64 = 8
@@ -38,6 +38,103 @@ pub struct Iface {
     send: bool
     /// Started by the Connect button.
     on: bool
+    snd: Sound
+}
+
+/// Settings of the sound modem, as typed. The sound input is the `host` of its interface.
+@derive(Eq)
+pub struct Sound {
+    /// One of aprs_core.modem_modes, which the numbers after it start from.
+    mode: str
+    bps: str
+    mark: str
+    space: str
+    rate: str
+    decoders: str
+    step: str
+    /// "mono", "left" or "right".
+    ear: str
+    output: str
+    /// "both", "left" or "right".
+    mouth: str
+    /// Percent of full scale.
+    level: str
+    tilt: str
+    /// "vox", "rts", "dtr", "civ", "rigctl" or "cm108".
+    ptt: str
+    ptt_port: str
+    /// Speed of the port for CI-V.
+    ptt_speed: str
+    /// The radio's CI-V address in hexadecimal, or the pin of a CM108.
+    ptt_arg: str
+    flip: bool
+    /// Milliseconds of flags before and after the packets.
+    lead: str
+    tail: str
+    /// Channel access: a try every so many milliseconds, with this chance out of 255.
+    slot: str
+    persist: str
+    duplex: bool
+}
+
+pub fn Sound.default() -> Sound {
+    Sound { mode: "1200", bps: "1200", mark: "1200", space: "2200", rate: "48000", decoders: "1", step: "30", ear: "mono", output: "default", mouth: "both", level: "50", tilt: "0",
+        ptt: "vox", ptt_port: "", ptt_speed: "19200", ptt_arg: "", flip: false, lead: "300", tail: "50", slot: "100", persist: "63", duplex: false }
+}
+
+/// Takes the numbers of a mode.
+pub fn Sound.choose(mut s: Sound, word: str) {
+    let .Some(m) = aprs_core.modem_mode(word) else { return }
+    s.mode = m.word.clone()
+    s.bps = "${m.bps}"
+    s.mark = "${m.mark.to_u64()}"
+    s.space = "${m.space.to_u64()}"
+    s.rate = "${m.rate}"
+    s.decoders = "${m.decoders}"
+    s.step = "30"
+}
+
+pub fn Sound.spec(s: Sound) -> aprs_core.ModemSpec {
+    let kind = match aprs_core.modem_mode(s.mode) { .Some(m) => m.kind, .None => aprs_core.Mod.Afsk }
+    aprs_core.ModemSpec { kind: kind, bps: whole(s.bps), mark: number(s.mark) ?? 0.0, space: number(s.space) ?? 0.0, rate: whole(s.rate), decoders: whole(s.decoders), step: number(s.step) ?? 0.0 }
+}
+
+/// A number without a fraction; 0 when there is none.
+pub fn whole(t: str) -> u64 { std.f64.clamp(number(t) ?? 0.0, 0.0, 1000000000.0).to_u64() }
+
+/// Names of the settings and where they are, for the file and the window.
+pub fn Sound.get(s: Sound, k: str) -> str {
+    match k {
+        "mode" => s.mode.clone(), "bps" => s.bps.clone(), "mark" => s.mark.clone(), "space" => s.space.clone(), "rate" => s.rate.clone(), "decoders" => s.decoders.clone()
+        "step" => s.step.clone(), "ear" => s.ear.clone(), "output" => s.output.clone(), "mouth" => s.mouth.clone(), "level" => s.level.clone(), "tilt" => s.tilt.clone()
+        "ptt" => s.ptt.clone(), "ptt_port" => s.ptt_port.clone(), "ptt_speed" => s.ptt_speed.clone(), "ptt_arg" => s.ptt_arg.clone(), "flip" => yes(s.flip), "lead" => s.lead.clone()
+        "tail" => s.tail.clone(), "slot" => s.slot.clone(), "persist" => s.persist.clone(), "duplex" => yes(s.duplex)
+        _ => ""
+    }
+}
+pub fn Sound.put(mut s: Sound, k: str, v: str) {
+    match k {
+        "mode" => s.mode = v.clone(), "bps" => s.bps = v.clone(), "mark" => s.mark = v.clone(), "space" => s.space = v.clone(), "rate" => s.rate = v.clone(), "decoders" => s.decoders = v.clone()
+        "step" => s.step = v.clone(), "ear" => s.ear = v.clone(), "output" => s.output = v.clone(), "mouth" => s.mouth = v.clone(), "level" => s.level = v.clone(), "tilt" => s.tilt = v.clone()
+        "ptt" => s.ptt = v.clone(), "ptt_port" => s.ptt_port = v.clone(), "ptt_speed" => s.ptt_speed = v.clone(), "ptt_arg" => s.ptt_arg = v.clone(), "flip" => s.flip = v == "yes", "lead" => s.lead = v.clone()
+        "tail" => s.tail = v.clone(), "slot" => s.slot = v.clone(), "persist" => s.persist = v.clone(), "duplex" => s.duplex = v == "yes"
+        _ => {}
+    }
+}
+const SOUND_KEYS: [str; 22] = ["mode", "bps", "mark", "space", "rate", "decoders", "step", "ear", "output", "mouth", "level", "tilt", "ptt", "ptt_port", "ptt_speed", "ptt_arg", "flip", "lead", "tail", "slot", "persist", "duplex"]
+
+fn Sound.to_text(s: Sound) -> str {
+    let out = ""
+    for k in SOUND_KEYS { out.push("${if out.is_empty() { "" } else { ";" }}${k}=${plain(s.get(k)).replace(";", "")}") }
+    out
+}
+fn Sound.parse(t: str) -> Sound {
+    let s = Sound.default()
+    for part in t.split(";") {
+        let eq = std.bytes.find_byte(part, 0, part.len(), 61u8)
+        if eq < part.len() { let k = part[0..eq].clone(); let v = part[eq + 1..].clone(); s.put(k, v) }
+    }
+    s
 }
 
 /// The makes of weather station.
@@ -54,12 +151,13 @@ pub fn next_make(kind: str) -> str {
 }
 
 /// Neither a network address nor a serial port.
-pub fn Iface.local(f: Iface) -> bool { f.proto == .Kernel || f.proto == .Weather && f.chan == "file" }
+pub fn Iface.local(f: Iface) -> bool { f.proto == .Kernel || f.proto == .Sound || f.proto == .Weather && f.chan == "file" }
 pub fn Iface.serial(f: Iface) -> bool { !f.local() && (f.host.trim().starts_with("/") || is_com(f.host)) }
 
 pub fn Iface.new(slot: u64, p: Proto) -> Iface {
     let (host, port, extra) = match p {
         .Internet => ("rotate.aprs2.net", "14580", "r/21.0/78.0/2200")
+        .Sound => ("default", "", "WIDE1-1,WIDE2-1")
         .Kiss => ("localhost", "8001", "WIDE1-1,WIDE2-1")
         .Agwpe => ("localhost", "8000", "WIDE1-1,WIDE2-1")
         .Text => ("", "9600", "WIDE1-1,WIDE2-1")
@@ -67,7 +165,7 @@ pub fn Iface.new(slot: u64, p: Proto) -> Iface {
         .Gps => ("localhost", "2947", "")
         .Weather => ("", "2400", "")
     }
-    Iface { slot: slot, proto: p, host: host, port: port, chan: "0", extra: extra, send: false, on: true }
+    Iface { slot: slot, proto: p, host: host, port: port, chan: "0", extra: extra, send: false, on: true, snd: Sound.default() }
 }
 
 /// An object of ours on the map.
@@ -191,11 +289,12 @@ pub fn Settings.parse(text: str) -> Settings {
         else if k == "iface" && list.len() < SLOTS {
             let part: Vec<str> = []
             for x in v.split("|") { part.push(x.clone()) }
-            if part.len() != 7 { continue }
+            if part.len() != 7 && part.len() != 8 { continue }
             let .Some(p) = proto_of(part[0]) else { continue }
             list.push(Iface {
                 slot: list.len(), proto: p, host: part[1].clone(), port: part[2].clone(), chan: part[3].clone(),
                 send: part[4] == "yes", on: part[5] == "yes", extra: part[6].clone(),
+                snd: if part.len() == 8 { Sound.parse(part[7]) } else { Sound.default() },
             })
         }
     }
@@ -214,7 +313,7 @@ pub fn Settings.to_text(s: Settings) -> str {
         out.push("object=${plain(o.name)}|${plain(o.lat)}|${plain(o.lon)}|${if o.symbol.contains("|") { "/-" } else { o.symbol.clone() }}|${plain(o.every)}|${yes(o.on)}|${plain(o.comment)}\n")
     }
     for f in s.ifaces {
-        out.push("iface=${f.proto.word()}|${plain(f.host)}|${plain(f.port)}|${plain(f.chan)}|${yes(f.send)}|${yes(f.on)}|${plain(f.extra)}\n")
+        out.push("iface=${f.proto.word()}|${plain(f.host)}|${plain(f.port)}|${plain(f.chan)}|${yes(f.send)}|${yes(f.on)}|${plain(f.extra)}${if f.proto == .Sound { "|${f.snd.to_text()}" } else { "" }}\n")
     }
     out
 }
@@ -278,6 +377,26 @@ test "settings survive saving" {
     assert t.ifaces.len() == 2 && t.ifaces[1].proto == .Kiss && t.ifaces[1].serial() && t.ifaces[1].send && !t.ifaces[1].on
     assert !t.ifaces[0].send && t.ifaces[1].extra == "WIDE1-1,WIDE2-1"
     assert Settings.default().home() is .None
+}
+
+test "settings of the sound modem survive saving" {
+    let s = Settings.default()
+    let f = Iface { host: "plughw:CARD=CODEC,DEV=0", ..Iface.new(1, .Sound) }
+    f.snd.choose("300")
+    f.snd.put("mark", "2110")
+    f.snd.put("output", "USB; Audio")
+    f.snd.put("ptt", "rts")
+    f.snd.put("flip", "yes")
+    s.ifaces.push(f)
+    let t = Settings.parse(s.to_text())
+    let g = t.ifaces[1]
+    assert g.proto == .Sound && g.proto.radio() && g.host == "plughw:CARD=CODEC,DEV=0" && !g.serial()
+    assert g.snd.mode == "300" && g.snd.mark == "2110" && g.snd.decoders == "7" && g.snd.output == "USB Audio" && g.snd.ptt == "rts" && g.snd.flip && !g.snd.duplex
+    assert g.snd.spec().fault() == "" && g.snd.spec().mark == 2110.0
+    assert Sound.parse("rubbish;=;mark").spec().fault() == ""
+    // Every setting has its name, and every mode can be used as it comes.
+    for k in SOUND_KEYS { let x = Sound.default(); x.put(k, "yes"); assert x.get(k) == "yes" }
+    for m in aprs_core.modem_modes() { let x = Sound.default(); x.choose(m.word); assert x.spec().fault() == "" }
 }
 
 test "objects and new settings survive saving" {
