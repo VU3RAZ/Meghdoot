@@ -38,12 +38,16 @@ Needs [Blood](https://github.com/anomalyco/blood) 0.0.28, clang, bubblewrap, cur
 
 Close it with the X in the title bar, the Quit button or Ctrl+Q.
 
-## Look (Setup tab)
+## Look (Setup, page Display)
 
 Dark, light, or as the computer is set (Auto), and large text, a fifth bigger: also with `Aa` at the top, Ctrl + and Ctrl −.
 A lit amber lamp marks what is switched on. TX at the top is red while any interface sends, and each interface has its own.
 
 ## Interfaces (Interfaces tab, up to 8)
+
+The left side shows a short card for each: state, frequency, Start, Sending. What can be set opens in a window over the map:
+**Settings…** on a card, "Add an interface…", "iGate, digipeater…", and Setup. Save keeps the changes, Undo takes those of an
+interface back, and Close or Esc brings back the map.
 
 The arrow on each card hides everything but its state.
 
@@ -82,7 +86,7 @@ Speed, tones, carrier and sample rate can be changed, so other AFSK pairs work, 
 For HF several decoders listen side by side, 30 Hz apart, for stations that are off frequency; the status line says how
 far off the last one was.
 
-- **Input and output** are separate: any card, left, right or both. "Show sound cards" lists them (ALSA names on Linux).
+- **Input and output** are separate: any card, left, right or both. "Change…" on the page Sound lists them (ALSA names on Linux).
 - **Push-to-talk:** VOX, RTS or DTR of a serial port, CI-V (Icom), Hamlib's `rigctld`, and on Linux a CM108 chip
   (`/dev/hidraw...`, which your user must be allowed to write).
 - **Timing:** TXDELAY, TXTAIL, SLOTTIME, PERSIST and full duplex, as in a TNC, but in milliseconds.
@@ -99,13 +103,13 @@ A card says "Changed, not in use yet" while an interface still runs with its old
 ones to use. If a radio found by the scan is set to VOX, the card offers to key it by the radio's own commands.
 
 The **Monitor** key plays what the radio hears on the computer's speaker while the modem decodes. Volume and key act at once;
-Save keeps them. The sound card for it is under Settings, "Monitor: where you listen". It never plays into a card that leads
+Save keeps them. The sound card for it is on the page Sound, "To your ears". It never plays into a card that leads
 to a transmitter, and is silent while Meghdoot sends.
 
 The **Signal** key shows what the modem hears: for AFSK a spectrum with the two tones marked, for PSK the constellation of
 the phase steps, for G3RUH the eye. The last two stay as they were at the last packet.
 
-**Scan for radios** (Interfaces tab) asks the serial ports for Icom and Xiegu (CI-V), Yaesu (also the FT-817, FT-857 and
+**Scan for radios** (Settings, page Radio, or "Add an interface…") asks the serial ports for Icom and Xiegu (CI-V), Yaesu (also the FT-817, FT-857 and
 FT-897), Kenwood and Elecraft radios, and for Baofeng handhelds on a programming cable. **Use this radio** sets a sound
 modem up for it: port, speed, address, 300 baud for a short wave radio or 1200 for others, and on Linux the sound card
 inside the radio. Sending stays off until you switch it on. Opening a port can key a radio for a moment if its
@@ -145,19 +149,19 @@ Symbols: from [Xastir](https://github.com/Xastir/Xastir), GPLv2.
 
 GNU General Public License, version 2: see `LICENSE`. wgpu-native and the Blood libraries are under the MIT licence, see `packaging/licenses`.
 
-## Station details (Setup tab)
+## Station details (Setup, page Details)
 
 Power, antenna height, gain and beam go out as the standard PHG code in front of the position comment; name, town, radio
 and antenna as a status packet. Only when "Send station details" is on; the tab shows the exact text.
 
-## On the move (Setup tab)
+## On the move (Setup, page Reports)
 
 With "Send position while moving" on, the GPS position goes out by itself with course, speed and height: every 30 s when
 walking, 10 s from 15 km/h, 5 s from 40 km/h and 1 s from 80 km/h, and once more after stopping. Moving means a steady
 real speed and at least 30 m from the resting place, so the wander of a GPS at rest sends nothing. A radio channel is
 slow and shared: there the reports are at least 30 s apart, adjustable down to 10.
 
-## At rest (Setup tab)
+## At rest (Setup, page Reports)
 
 "Send position regularly" sends position, or weather when a station is connected, every 30 minutes or at another interval
 of 10 minutes or more. It pauses while the reports of a moving station go out.
@@ -166,7 +170,7 @@ of 10 minutes or more. It pauses while the reports of a moving station go out.
 The card of a GPS shows the coordinates, the speed, and a compass with the heading. The needle turns only while you really
 move; at rest it stays, pale, at the last heading.
 
-## Digipeater (Interfaces tab)
+## Digipeater (Interfaces, "iGate, digipeater…")
 
 Off, "My call" (packets that name my callsign), "Fill-in" (also `WIDE1-1`, right for most home stations) or "Wide" (up to
 `WIDE3-3`, only for high places). It sends on the interface where it heard the packet, puts its own callsign in the path and
@@ -185,7 +189,7 @@ Those whose area covers my position, or that name one of my words (a state, for 
 on the map. A click on another warning shows its area. Weather bulletins sent by APRS (`NWS-...`) are listed, too.
 Do not rely on this alone in an emergency.
 
-## Log
+## Log (Setup, page Log)
 
 - A text file for each day in `~/.local/share/meghdoot/logs` (Windows: `%LOCALAPPDATA%\Meghdoot\logs`): time in UTC,
   interface, `rx` or `tx`, packet.

@@ -198,6 +198,15 @@ test "changed and better" {
     assert f.better() == .Some(("ft817", "FT-817 commands"))
 }
 
+/// The settings that are no interface's and do not act at once, to see whether they have changed.
+pub fn Settings.gist(s: Settings) -> str {
+    let out = ""
+    for l in s.to_text().lines() {
+        if !l.starts_with("iface=") && !l.starts_with("theme=") && !l.starts_with("large=") && !l.starts_with("folded=") && !l.starts_with("streets=") && !l.starts_with("object=") { out.push(l); out.push("\n") }
+    }
+    out
+}
+
 /// The digipeater path that suits most stations on VHF.
 const USUAL_PATH: str = "WIDE1-1,WIDE2-1"
 

@@ -7,7 +7,7 @@ pub const HEAD: f32 = 52.0
 pub const FOOT: f32 = 26.0
 
 @derive(Copy, Eq)
-pub enum Tab { Stations, Messages, Raw, Ports, Setup, Objects, Alerts, Log }
+pub enum Tab { Stations, Messages, Raw, Ports, Objects, Alerts }
 
 @derive(Copy, Eq)
 pub enum Field { Search, Call, Lat, Lon, Symbol, Comment, Operator, Town, Radio, Antenna, Watts, Height, Gain, Beam, AirEvery, To, Text, Host, Port, Chan, Extra, RestEvery, LogDays, DbTo, Restore, AlertUrl, AlertWords, ObjName, ObjLat, ObjLon, ObjSymbol, ObjComment, ObjEvery }
@@ -23,29 +23,34 @@ pub enum Msg {
     Set { slot: u64, field: Field, text: str }
     Quit
     Add { proto: Proto }
-    Open { slot: u64 }
+    /// The window over the map, and one of its pages.
+    Open { what: Pop, sheet: u64 }
+    Sheet { n: u64 }
+    /// The list of ports or sound cards that is open, and a choice from it.
+    Picking { key: str }
+    Picked { slot: u64, key: str, text: str }
+    ClosePop
+    Undo
+    StartsOn { slot: u64, on: bool }
+    GateNet { on: bool }
+    GateAir { on: bool }
+    Track { on: bool }
+    Rest { on: bool }
+    Tell { on: bool }
+    LogOn { on: bool }
     Remove { slot: u64 }
     Run { slot: u64 }
     Halt { slot: u64 }
     ToggleSend { slot: u64 }
-    ToggleOn { slot: u64 }
-    ToggleGateNet
-    ToggleGateAir
-    FindPorts
-    FindCards
     /// A setting of the sound modem that is being edited.
     Snd { slot: u64, key: str, text: str }
     SoundMode { slot: u64, word: str }
     Tone { slot: u64, which: u64 }
-    UsePort { slot: u64, path: str }
     Monitor { slot: u64, on: bool, volume: u64, card: str }
     ToggleLabels
     ToggleTrails
     ToggleStreets
-    ToggleTell
-    ToggleTrack
     ToggleMine
-    ToggleRest
     Digi { mode: str }
     NextMake { slot: u64 }
     GpsBy { slot: u64, how: str }
@@ -54,7 +59,6 @@ pub enum Msg {
     RemoveObject { i: u64 }
     ToggleObject { i: u64 }
     ObjectHere
-    ToggleLog
     UseDb { kind: str }
     ToggleAlerts
     ShowAlert { id: str }
@@ -65,10 +69,9 @@ pub enum Msg {
     ClearPath { slot: u64 }
     /// Push-to-talk by the radio's own commands instead of VOX.
     KeyIt { slot: u64 }
-    ToggleSpots { slot: u64 }
     Fold { slot: u64 }
     Scan { rts: bool }
-    UseRadio { at: u64 }
+    UseRadio { at: u64, slot: u64 }
     OwnSpot { slot: u64, text: str }
     Tune { slot: u64, hz: u64 }
     HomeHere
@@ -88,10 +91,10 @@ pub enum Msg {
 }
 
 /// What an interface is doing.
-/// `open`, `signal` and `spots`: what its card shows, the settings among it.
+/// `signal`: whether its card shows the picture of what it hears.
 /// `used` and `kept`: the settings it was started with, and those in the file.
 /// `tx` and `rx`: until when the lamps are lit. `sent`: the last position on short wave; `owed`: where we stopped is still to be told there.
-pub struct State { wanted: bool, up: bool, ready: bool, text: str, packets: u64, tx: u64, rx: u64, scope: Option<aprs_core.Scope>, dial: u64, mode: str, dialled: str, sent: u64, owed: bool, open: bool, signal: bool, spots: bool, used: str, kept: str }
+pub struct State { wanted: bool, up: bool, ready: bool, text: str, packets: u64, tx: u64, rx: u64, scope: Option<aprs_core.Scope>, dial: u64, mode: str, dialled: str, sent: u64, owed: bool, signal: bool, used: str, kept: str }
 
 pub struct App {
     set: Settings
@@ -99,11 +102,20 @@ pub struct App {
     map: MapData
     icons: Icons
     tab: Tab
+    /// The window over the map, its page, and the interface as it was when it opened (none or one).
+    pop: Pop
+    sheet: u64
+    undo: Vec<Iface>
+    /// The page offers ports or sound cards, which have to be looked for.
+    peek: bool
+    /// The choice whose list is open.
+    picking: str
+    /// Settings::gist of what is in the file.
+    file: str
     /// By slot number.
     states: Vec<State>
     gate: aprs_core.Gate
     ports: Vec<str>
-    looked: bool
     /// Sound cards to record from and to play to: name and description.
     ears: Vec<(str, str)>
     mouths: Vec<(str, str)>
@@ -200,11 +212,12 @@ const SECOND: u64 = 1000000000
 
 pub fn App.new(move set: Settings, move map: MapData, move icons: Icons) -> App {
     let states: Vec<State> = []
-    for _ in 0..SLOTS { states.push(State { wanted: false, up: false, ready: false, text: "stopped", packets: 0, tx: 0, rx: 0, scope: .None, dial: 0, mode: "", dialled: "", sent: 0, owed: false, open: false, signal: true, spots: false, used: "", kept: "" }) }
+    for _ in 0..SLOTS { states.push(State { wanted: false, up: false, ready: false, text: "stopped", packets: 0, tx: 0, rx: 0, scope: .None, dial: 0, mode: "", dialled: "", sent: 0, owed: false, signal: true, used: "", kept: "" }) }
     for f in set.ifaces { if f.slot < SLOTS { states[f.slot].kept = f.gist() } }
+    let file = set.gist()
     let a = App {
-        set: move set, db: aprs_core.Db.new(), map: move map, icons: move icons, tab: .Stations,
-        states: states, gate: aprs_core.Gate.new(), ports: [], looked: false, ears: [], mouths: [],
+        set: move set, db: aprs_core.Db.new(), map: move map, icons: move icons, tab: .Stations, pop: .None, sheet: 0, undo: [], peek: false, picking: "", file: file,
+        states: states, gate: aprs_core.Gate.new(), ports: [], ears: [], mouths: [],
         fix: aprs_core.Fix { ok: false, lat: 0.0, lon: 0.0, has_alt: false, alt_m: 0.0, sats: 0, has_speed: false, kmh: 0.0, course: 0.0, hdop: 0.0 }, motion: aprs_core.Motion.new(), reports: 0, air_at: 0, fix_at: 0, weather: "", weather_at: 0,
         note: "", now: 0, clock: "", cx: 0.0, cy: 0.0, z: 5.0, vw: 1280.0 - SIDE, vh: 800.0 - HEAD, seen: std.sync.Atomic.new(0u64), streets: Streets.new(), ask: false,
         sheets: [ui.ImageId.none(), ui.ImageId.none()], front: 0, sheet_w: 0.0, sheet_h: 0.0, wheel_at: 0, segs: [], marks: [],
@@ -556,9 +569,9 @@ fn App.whereabouts(a: App, stopped: bool) -> str {
 }
 
 fn App.start(mut a: App, i: u64, links: Vec<std.sync.Channel<Cmd>>) {
-    if a.call().len() < 3 { a.tab = .Setup; a.note = "Enter your callsign first"; return }
+    if a.call().len() < 3 { a.show_pop(.Setup, 0); a.note = "Enter your callsign first"; return }
     let f = a.set.ifaces[i]
-    if f.host.trim().is_empty() { a.tab = .Ports; a.states[f.slot].open = true; a.set.ifaces[i].folded = false; a.note = "Interface ${i + 1}: fill in where it is connected"; return }
+    if f.host.trim().is_empty() { a.tab = .Ports; a.show_pop(.Iface { slot: f.slot }, if f.proto == .Sound { 3 } else { 0 }); a.note = "Interface ${i + 1}: fill in where it is connected"; return }
     let chan = std.num.parse_u64(f.chan.trim()) ?? 0
     a.note = ""
     a.states[f.slot].wanted = true
@@ -577,12 +590,37 @@ fn App.start(mut a: App, i: u64, links: Vec<std.sync.Channel<Cmd>>) {
     } })
 }
 
+/// Changes one setting of a sound modem.
+fn App.sound_setting(mut a: App, slot: u64, key: str, text: str, links: Vec<std.sync.Channel<Cmd>>) {
+    let .Some(i) = a.iface(slot) else { return }
+    if key == "input" { a.set.ifaces[i].host = text.clone() } else { a.set.ifaces[i].snd.put(key, text) }
+    // Another card to listen on counts at once.
+    if key == "speaker" && a.set.ifaces[i].snd.monitor { a.listen(slot, true, a.set.ifaces[i].snd.loudness(), text, links) }
+}
+
+/// Opens the window over the map.
+fn App.show_pop(mut a: App, what: Pop, sheet: u64) {
+    if what is .Iface { slot } && what != a.pop { a.undo = if a.iface(slot) is .Some(i) { [a.set.ifaces[i].clone()] } else { [] } }
+    a.pop = what
+    a.picking = ""
+    a.sheet = sheet
+    a.note = ""
+    a.peek = true
+}
+
+/// Finds the ports and sound cards that the open page offers.
+fn App.look_around(mut a: App) needs { std.sys.Fs, Native } {
+    a.peek = false
+    let .Iface { slot } = a.pop else { return }
+    let .Some(i) = a.iface(slot) else { return }
+    if a.set.ifaces[i].proto != .Sound || a.sheet == 0 { a.ports = serial_ports() }
+    if a.set.ifaces[i].proto == .Sound && a.sheet == 3 { a.ears = sound_cards(false); a.mouths = sound_cards(true) }
+}
+
 /// The card of a slot as a new interface finds it.
 fn App.fresh(mut a: App, slot: u64) {
-    a.states[slot].open = false
     a.states[slot].kept = ""
     a.states[slot].signal = true
-    a.states[slot].spots = false
     a.states[slot].dial = 0
     a.states[slot].dialled = ""
 }
@@ -829,7 +867,7 @@ fn App.tick(mut a: App, links: Vec<std.sync.Channel<Cmd>>, events: std.sync.Chan
 }
 
 /// A sound modem for a radio that was found: the one that has it already, one that was never set up, or a new one.
-fn App.use_radio(mut a: App, at: u64, links: Vec<std.sync.Channel<Cmd>>) {
+fn App.use_radio(mut a: App, at: u64, into: u64, links: Vec<std.sync.Channel<Cmd>>) {
     if at >= a.radios.len() { return }
     let r = a.radios[at].clone()
     let which = a.set.ifaces.len()
@@ -838,6 +876,9 @@ fn App.use_radio(mut a: App, at: u64, links: Vec<std.sync.Channel<Cmd>>) {
         if f.proto != .Sound { continue }
         let same = !f.snd.ptt_port.is_empty() && (f.snd.ptt_port == r.port || f.snd.ptt_port == r.dev)
         let fresh = f.snd.radio.is_empty() && f.snd.ptt == "vox" && f.host == "default" && !a.states[f.slot].wanted
+        // The interface whose settings are open gets it.
+        if f.slot == into { which = i; break }
+        if into != SLOTS { continue }
         if same { which = i; break }
         if fresh && which == a.set.ifaces.len() { which = i }
     }
@@ -857,8 +898,7 @@ fn App.use_radio(mut a: App, at: u64, links: Vec<std.sync.Channel<Cmd>>) {
     let f = a.set.ifaces[which].clone()
     f.fit(r)
     a.set.ifaces[which] = f
-    a.set.ifaces[which].folded = false
-    a.states[slot].spots = true
+    a.show_pop(.Iface { slot: slot }, 1)
     // Others that were found stay on offer.
     let _ = try a.radios.remove(at)
     if a.radios.is_empty() { a.scanned = []; a.silent = false }
@@ -926,15 +966,45 @@ fn App.update(mut a: App, move msg: Msg, links: Vec<std.sync.Channel<Cmd>>, even
                 a.states[slot].packets = 0
                 a.states[slot].scope = .None
                 a.fresh(slot)
-                a.states[slot].open = true
+                a.show_pop(.Iface { slot: slot }, 0)
             }
         }
-        .Open { slot } => a.states[slot].open = !a.states[slot].open
+        .Open { what, sheet } => if a.pop == what && a.sheet == sheet { a.pop = .None } else { a.show_pop(what, sheet) }
+        .Sheet { n } => { if a.sheet != n { a.picking = "" }; a.sheet = n; a.peek = true }
+        .Picking { key } => { a.picking = key; a.peek = true }
+        .Picked { slot, key, text } => {
+            a.picking = ""
+            if a.iface(slot) is .Some(i) { if key == "host" { a.set.ifaces[i].host = text } else { a.sound_setting(slot, key, text, links) } }
+        }
+        .ClosePop => a.pop = .None
+        .Undo => {
+            if a.undo.len() == 1 && a.iface(a.undo[0].slot) is .Some(i) {
+                // What acts at once stays as it is now.
+                let (was, now) = (a.undo[0].clone(), a.set.ifaces[i].clone())
+                was.on = now.on
+                was.folded = now.folded
+                was.snd.monitor = now.snd.monitor
+                was.snd.volume = now.snd.volume.clone()
+                was.snd.speaker = now.snd.speaker.clone()
+                was.snd.freq = now.snd.freq.clone()
+                let slot = was.slot
+                a.set.ifaces[i] = was
+                if a.states[slot].wanted && a.states[slot].used != a.set.ifaces[i].gist() { a.start(i, links) }
+            }
+        }
+        .StartsOn { slot, on } => { if a.iface(slot) is .Some(i) { a.set.ifaces[i].on = on } }
+        .GateNet { on } => a.set.gate_net = on
+        .GateAir { on } => a.set.gate_air = on
+        .Track { on } => a.set.track = on
+        .Rest { on } => { a.set.rest = on; a.rest_at = 0 }
+        .Tell { on } => a.set.tell = on
+        .LogOn { on } => a.set.log = on
         .Remove { slot } => {
             if a.iface(slot) is .Some(i) {
                 a.halt(slot, links)
                 let _ = try a.set.ifaces.remove(i)
                 a.fresh(slot)
+                a.pop = .None
                 a.note = "Interface ${i + 1} removed. Press Save to keep it so"
             }
         }
@@ -946,26 +1016,18 @@ fn App.update(mut a: App, move msg: Msg, links: Vec<std.sync.Channel<Cmd>>, even
                 if a.states[slot].wanted { a.start(i, links) }
             }
         }
-        .ToggleOn { slot } => { if a.iface(slot) is .Some(i) { a.set.ifaces[i].on = !a.set.ifaces[i].on } }
-        .ToggleGateNet => a.set.gate_net = !a.set.gate_net
-        .ToggleGateAir => a.set.gate_air = !a.set.gate_air
-        .FindPorts => { a.ports = serial_ports(); a.looked = true }
-        .UsePort { slot, path } => { if a.iface(slot) is .Some(i) { if a.set.ifaces[i].proto == .Sound { a.set.ifaces[i].snd.ptt_port = path } else { a.set.ifaces[i].host = path } } }
-        .FindCards => { a.ears = sound_cards(false); a.mouths = sound_cards(true); if a.ears.is_empty() && a.mouths.is_empty() { a.note = "No sound card found" } }
-        .Snd { slot, key, text } => { if a.iface(slot) is .Some(i) { if key == "input" { a.set.ifaces[i].host = text } else { a.set.ifaces[i].snd.put(key, text) }; if key == "speaker" && a.set.ifaces[i].snd.monitor { let (n, to) = (a.set.ifaces[i].snd.loudness(), a.set.ifaces[i].snd.speaker.clone()); a.listen(slot, true, n, to, links) } } }
+        .Snd { slot, key, text } => a.sound_setting(slot, key, text, links)
         .SoundMode { slot, word } => { if a.iface(slot) is .Some(i) { a.set.ifaces[i].choose(word) } }
         .Tone { slot, which } => {
             if a.iface(slot) is .Some(i) {
                 if a.can_send(i) { let _ = links[slot].send(Cmd.Tone { which: which }) } else { a.note = "Start this interface with sending on first" }
             }
         }
-        .Show { tab } => a.tab = tab
+        .Show { tab } => { a.tab = tab; a.pop = .None }
         .Edit { field, text } => a.edit(field, text)
         .Set { slot, field, text } => a.put_iface(slot, field, text)
         .ToggleLabels => a.labels = !a.labels
         .ToggleTrails => a.trails = !a.trails
-        .ToggleTrack => { a.set.track = !a.set.track }
-        .ToggleTell => a.set.tell = !a.set.tell
         .ToggleStreets => { a.set.streets = !a.set.streets; a.look() }
         .ToggleMine => a.mine = !a.mine
         .Save => {
@@ -974,20 +1036,18 @@ fn App.update(mut a: App, move msg: Msg, links: Vec<std.sync.Channel<Cmd>>, even
             if std.bytes.rfind_byte(std.bytes.of_str(path), 47u8) is .Some(cut) { let _ = try std.sys.Fs.make_dir_all(path[0..cut]) }
             let r = try std.sys.write_text(path, a.set.to_text())
             a.note = if r.is_ok() { "Saved" } else { "Could not save ${config_path()}" }
-            if r.is_ok() { for f in a.set.ifaces { a.states[f.slot].kept = f.gist() } }
+            if r.is_ok() { a.file = a.set.gist(); for f in a.set.ifaces { a.states[f.slot].kept = f.gist() } }
             if r.is_ok() { a.restart(links); a.note = "Saved"; a.apply = true }
         }
         .Fold { slot } => {
             if a.iface(slot) is .Some(i) {
                 a.set.ifaces[i].folded = !a.set.ifaces[i].folded
-                a.states[slot].open = false
                 a.keep_display()
             }
         }
-        .UseRadio { at } => a.use_radio(at, links)
+        .UseRadio { at, slot } => a.use_radio(at, slot, links)
         // The scan itself is started in `step`, which has the channel.
         .Scan { .. } => {}
-        .ToggleSpots { slot } => a.states[slot].spots = !a.states[slot].spots
         .Monitor { slot, on, volume, card } => a.listen(slot, on, volume, card, links)
         .OwnSpot { slot, text } => { if a.iface(slot) is .Some(i) { a.set.ifaces[i].snd.freq = text } }
         .Tune { slot, hz } => {
@@ -1009,7 +1069,6 @@ fn App.update(mut a: App, move msg: Msg, links: Vec<std.sync.Channel<Cmd>>, even
         .ToggleSignal { slot } => a.states[slot].signal = !a.states[slot].signal
         .Theme { name } => { a.set.theme = name; a.dress = true; a.keep_display() }
         .Large { on } => { if a.set.large != on { a.set.large = on; a.dress = true; a.keep_display() } }
-        .ToggleRest => { a.set.rest = !a.set.rest; a.rest_at = 0 }
         .Digi { mode } => a.set.digi = mode
         .NextMake { slot } => {
             if a.iface(slot) is .Some(i) {
@@ -1044,7 +1103,6 @@ fn App.update(mut a: App, move msg: Msg, links: Vec<std.sync.Channel<Cmd>>, even
                 a.edit(.ObjLon, degrees(lon))
             }
         }
-        .ToggleLog => { a.set.log = !a.set.log; a.apply = true }
         .UseDb { kind } => { a.set.db_kind = kind; a.apply = true }
         .ToggleAlerts => {
             a.set.alerts = !a.set.alerts
@@ -1091,7 +1149,7 @@ fn App.update(mut a: App, move msg: Msg, links: Vec<std.sync.Channel<Cmd>>, even
         }
         .SendText => a.compose()
         .Pick { name } => { a.picked = name; a.follow = false; a.center() }
-        .Reply { to } => { a.to = to; a.tab = .Messages }
+        .Reply { to } => { a.to = to; a.tab = .Messages; a.pop = .None }
         .Center => a.center()
         .Follow => { a.follow = !a.follow; a.center() }
         .Press { x, y } => { a.held = true; a.moved = false; a.px = x; a.py = y }
@@ -1224,6 +1282,7 @@ fn step(mut a: App, move m: Msg, move c: ui.Cmds<Msg>, links: Vec<std.sync.Chann
         }
     }
     a.update(move m, links, events)
+    if a.peek { a.look_around() }
     a.refresh(host, jobs, news)
     if a.dress {
         a.dress = false

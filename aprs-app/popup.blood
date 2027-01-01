@@ -1,0 +1,510 @@
+namespace aprs_app
+
+// The window over the map: everything that is set rather than watched. The map is back when it closes.
+
+/// What is open over the map.
+@derive(Copy, Eq)
+pub enum Pop { None, Iface { slot: u64 }, Add, Relay, Setup }
+
+const LABEL: f32 = 230.0
+
+/// The pages of the window, in order.
+fn App.sheets_of(a: App) -> Vec<str> {
+    match a.pop {
+        .Iface { slot } => match a.iface(slot) {
+            .Some(i) => if a.set.ifaces[i].proto == .Sound { ["Radio", "Frequencies", "Modem", "Sound", "Timing", "More"] } else { [] }
+            .None => []
+        }
+        .Setup => ["Station", "Reports", "Details", "Display", "Log"]
+        _ => []
+    }
+}
+
+fn popup(a: App, mut v: ui.View<Msg>, w: f32, h: f32) {
+    if a.pop == .None || w < 200.0 || h < 200.0 { return }
+    let k = a.skin()
+    let back = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(rgb(0u8, 0u8, 0u8).with_alpha(if k.light { 0.30 } else { 0.50 })) })
+    let wide = if w - 32.0 > 860.0 { 860.0f32 } else { w - 32.0 }
+    v.col("shade", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: .Center, pad: ui.Insets.xy(0.0, 16.0), style: back }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .ClosePop)
+        let st = v.style(ui.Style { overlay: true, blocks_input: true, clip_children: true, bg: .Some(k.panel()), border: .Some(k.accent()), border_w: 2.0, radius: 10.0 })
+        v.col("window", ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: h - 32.0 }, style: st }) { mut v =>
+            pop_head(a, mut v)
+            let names = a.sheets_of()
+            if !names.is_empty() {
+                v.row("sheets", ui.Box { gap: 6.0, pad: ui.Insets.xy(18.0, 10.0) }) { mut v =>
+                    for i in 0..names.len() { v.col_ix(i, ui.Box { w: .Hug }) { mut v => page(k, mut v, "s", names[i], a.sheet == i, .Sheet { n: i }) } }
+                }
+            }
+            line(k, mut v, "l1")
+            v.scroll(match a.pop { .Iface { slot } => "in${slot}-${a.sheet}", .Setup => "set${a.sheet}", .Add => "add", _ => "relay" }, ui.Box { w: .Fill, h: .Fill, gap: 12.0, pad: ui.Insets.all(18.0) }) { mut v =>
+                match a.pop {
+                    .Iface { slot } => if a.iface(slot) is .Some(i) {
+                        let f = a.set.ifaces[i]
+                        if f.proto == .Sound { sound_sheet(a, f, mut v) } else { link_sheet(a, f, mut v) }
+                    }
+                    .Add => add_sheet(a, mut v)
+                    .Relay => relay_sheet(a, mut v)
+                    .Setup => setup_sheet(a, mut v)
+                    .None => {}
+                }
+            }
+            line(k, mut v, "l2")
+            pop_foot(a, mut v)
+        }
+    }
+}
+
+fn line(k: Skin, mut v: ui.View<Msg>, key: str) { v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(k.line()) }) }) }
+
+fn pop_head(a: App, mut v: ui.View<Msg>) {
+    let k = a.skin()
+    let st = v.style(ui.Style { bg: .Some(k.raised()) })
+    v.row("head", ui.Box { w: .Fill, gap: 10.0, align: .Center, pad: ui.Insets.xy(18.0, 12.0), style: st }) { mut v =>
+        let (title, about) = match a.pop {
+            .Iface { slot } => match a.iface(slot) {
+                .Some(i) => ("Interface ${i + 1}: ${a.set.ifaces[i].proto.title()}", if a.set.ifaces[i].snd.radio.is_empty() { state_text(a, a.set.ifaces[i]) } else { "${a.set.ifaces[i].snd.radio}, ${state_text(a, a.set.ifaces[i])}" })
+                .None => ("", "")
+            }
+            .Add => ("Add an interface", "A radio, a receiver or the internet")
+            .Relay => ("iGate and digipeater", "Passing on packets of others")
+            _ => ("Setup", "My station and this program")
+        }
+        v.col("t", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+            v.text("title", title, v.style(ui.Style { color: .Some(k.ink()), font: ui.Font { scale: 1.25, face: ui.FACE_SEMIBOLD } }))
+            small(k, mut v, "about", about, k.muted())
+        }
+        if a.pop is .Iface { slot } {
+            if a.states[slot].wanted { press(k, mut v, "halt", "Stop", .Halt { slot: slot }) } else { press(k, mut v, "run", "Start", .Run { slot: slot }) }
+        }
+        press(k, mut v, "close", "✕  Close", .ClosePop)
+    }
+}
+
+fn pop_foot(a: App, mut v: ui.View<Msg>) {
+    let k = a.skin()
+    let st = v.style(ui.Style { bg: .Some(k.raised()) })
+    v.row("foot", ui.Box { w: .Fill, h: .Fixed { pt: 52.0 }, gap: 10.0, align: .Center, pad: ui.Insets.xy(18.0, 0.0), style: st }) { mut v =>
+        let (text, ink, back) = match a.pop {
+            .Iface { slot } => match a.iface(slot) {
+                .Some(i) => {
+                    let s = a.states[slot]
+                    let now = a.set.ifaces[i].gist()
+                    if s.wanted && s.used != now { ("Changed, not in use yet", k.red(), a.undo.len() == 1) } else if s.kept != now { ("Changed, not saved yet", k.accent(), a.undo.len() == 1 && a.undo[0].gist() != now) } else { ("", k.muted(), false) }
+                }
+                .None => ("", k.muted(), false)
+            }
+            .Add => ("", k.muted(), false)
+            _ => if a.file != a.set.gist() { ("Changed, not saved yet", k.accent(), false) } else { ("", k.muted(), false) }
+        }
+        say_text(k, mut v, "t", if text.is_empty() { a.note } else { text }, ink, 0.95)
+        v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+        if back { press(k, mut v, "undo", "Undo", .Undo) }
+        if a.pop != .Add { main_key(k, mut v, "save", "Save", .Save) }
+    }
+}
+
+/// Text over the width of the window.
+fn note(k: Skin, mut v: ui.View<Msg>, key: str, text: str, color: ui.Color) {
+    let most = if v.width() > 1240.0 { 100u64 } else { 66 }
+    wrap_at(k, mut v, key, text, color, most)
+}
+
+fn heading(k: Skin, mut v: ui.View<Msg>, key: str, text: str) { say_text(k, mut v, key, text, k.accent(), 1.05) }
+
+/// A name on the left, and what belongs to it on the right.
+fn form(k: Skin, mut v: ui.View<Msg>, key: str, label: str, hint: str, body: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { w: .Fill, gap: 14.0, align: .Start }) { mut v =>
+        v.col("l", ui.Box { w: .Fixed { pt: LABEL }, gap: 1.0, pad: ui.Insets.xy(0.0, 3.0) }) { mut v =>
+            say_text(k, mut v, "n", label, k.ink(), 0.95)
+            if !hint.is_empty() { say_text(k, mut v, "h", hint, k.faint(), 0.8) }
+        }
+        v.col("r", ui.Box { w: .Fill, gap: 6.0 }, body)
+    }
+}
+
+fn field_style(k: Skin, mut v: ui.View<Msg>, empty: bool) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(k.field()), border: .Some(k.edge()), border_w: 1.0, radius: 6.0, color: .Some(if empty { k.faint() } else { k.ink() }), pad: ui.Insets.xy(8.0, 4.0), font: font(0.95) })
+}
+const SHORT: f32 = 120.0
+const LONG: f32 = 360.0
+
+/// A setting of the sound modem.
+fn snd_row(k: Skin, mut v: ui.View<Msg>, slot: u64, key: str, label: str, hint: str, value: str, w: f32) {
+    form(k, mut v, key, label, hint) { mut v =>
+        let st = field_style(k, mut v, value.is_empty())
+        v.field("f", "not filled in", value, ui.FieldSpec { w: .Fixed { pt: w }, h: .Fixed { pt: 30.0 }, style: st }) { move t => Msg.Snd { slot: slot, key: key.clone(), text: t } }
+    }
+}
+/// A setting every kind of interface has.
+fn link_row(k: Skin, mut v: ui.View<Msg>, slot: u64, key: str, label: str, hint: str, value: str, field: Field, w: f32) {
+    form(k, mut v, key, label, hint) { mut v =>
+        let st = field_style(k, mut v, value.is_empty())
+        v.field("f", "not filled in", value, ui.FieldSpec { w: .Fixed { pt: w }, h: .Fixed { pt: 30.0 }, style: st }) { move t => Msg.Set { slot: slot, field: field, text: t } }
+    }
+}
+/// A setting of the station or the program.
+fn set_row(k: Skin, mut v: ui.View<Msg>, key: str, label: str, hint: str, value: str, field: Field, w: f32) {
+    form(k, mut v, key, label, hint) { mut v =>
+        let st = field_style(k, mut v, value.is_empty())
+        v.field("f", "not filled in", value, ui.FieldSpec { w: .Fixed { pt: w }, h: .Fixed { pt: 30.0 }, style: st }) { move t => Msg.Edit { field: field, text: t } }
+    }
+}
+
+/// One of several words for a setting of the sound modem; a new line after every `line` keys.
+fn choose(k: Skin, mut v: ui.View<Msg>, slot: u64, key: str, now: str, list: Vec<(str, str)>, line: u64) {
+    let n = 0u64
+    while n < list.len() {
+        let end = std.num.min(n + line, list.len())
+        v.row_ix(n, ui.Box { gap: 6.0 }) { mut v =>
+            for i in n..end { v.col_ix(i, ui.Box { w: .Hug }) { mut v => button(k, mut v, "b", list[i].1, now == list[i].0, .Snd { slot: slot, key: key.clone(), text: list[i].0.clone() }) } }
+        }
+        n = end
+    }
+}
+fn yes_no(k: Skin, mut v: ui.View<Msg>, on: bool, move yes: Msg, move no: Msg) {
+    v.row("yn", ui.Box { gap: 6.0 }) { mut v =>
+        button(k, mut v, "y", "Yes", on, move yes)
+        button(k, mut v, "n", "No", !on, move no)
+    }
+}
+
+/// "USB Audio CODEC, USB Audio Hardware device with all software conversions" says nothing more than its start.
+fn card_name(t: str) -> str { t.replace(" Hardware device with all software conversions", "").replace("Default ALSA Output (currently PipeWire Media Server)", "The computer's default").trim().clone() }
+
+/// A choice from a long list: one line until the user wants to change it.
+fn pick_row(a: App, mut v: ui.View<Msg>, slot: u64, key: str, label: str, hint: str, now: str, list: Vec<(str, str)>) {
+    let k = a.skin()
+    let open = a.picking == key
+    form(k, mut v, key, label, hint) { mut v =>
+        let shown = if now.is_empty() { "Not chosen yet" } else { now.clone() }
+        for x in list { if x.0 == now && !x.1.is_empty() { shown = x.1.clone() } }
+        v.row("now", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            v.text("t", if shown.len() > 62 { "${std.text.from_utf8_lossy(std.bytes.of_str(shown)[0..60])}…" } else { shown }, v.style(ui.Style { color: .Some(if now.is_empty() { k.red() } else { k.ink() }), font: ui.Font { scale: 0.95, face: ui.FACE_SEMIBOLD } }))
+            press(k, mut v, "b", if open { "Done" } else { "Change…" }, .Picking { key: if open { "" } else { key.clone() } })
+        }
+        if open {
+            if list.is_empty() { small(k, mut v, "none", "None found", k.faint()) }
+            for i in 0..list.len() {
+                let (name, about) = (list[i].0.clone(), list[i].1.clone())
+                v.row_ix(i, ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(0.0, 2.0) }) { mut v =>
+                    v.on_click(.Picked { slot: slot, key: key.clone(), text: name.clone() })
+                    lamp(k, mut v, "l", 9.0, now == name, k.amber())
+                    say_text(k, mut v, "t", if about.is_empty() { name.clone() } else { about.clone() }, if now == name { k.ink() } else { k.muted() }, 0.92)
+                }
+            }
+            v.row("other", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                small(k, mut v, "o", "Other", k.muted())
+                let st = field_style(k, mut v, now.is_empty())
+                v.field("f", "not filled in", now, ui.FieldSpec { w: .Fixed { pt: LONG }, h: .Fixed { pt: 30.0 }, style: st }) { move t => if key == "host" { Msg.Set { slot: slot, field: .Host, text: t } } else { Msg.Snd { slot: slot, key: key.clone(), text: t } } }
+                press(k, mut v, "again", "Look again", .Sheet { n: a.sheet })
+            }
+        }
+    }
+}
+fn cards_of(list: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for x in list { out.push((x.0.clone(), if x.0 == "default" { "The computer's default" } else { card_name(x.1) })) }
+    out
+}
+fn ports_of(a: App) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for p in a.ports { out.push((p.clone(), p.replace("/dev/serial/by-id/", "").replace("usb-", "").replace("_", " ").replace("Silicon Labs ", "").replace(" USB to UART Bridge Controller", ""))) }
+    out
+}
+
+test "names of cards" {
+    assert card_name("USB Audio CODEC, USB Audio Hardware device with all software conversions") == "USB Audio CODEC, USB Audio"
+    assert cards_of([("default", "x"), ("null", "")]) == [("default", "The computer's default"), ("null", "")]
+}
+
+fn sound_sheet(a: App, f: Iface, mut v: ui.View<Msg>) {
+    let k = a.skin()
+    let clash = a.set.clash(f)
+    if !clash.is_empty() { note(k, mut v, "clash", clash, k.red()) }
+    match a.sheet {
+        0 => radio_sheet(a, f, mut v)
+        1 => {
+            note(k, mut v, "why", "Where APRS is found in this mode. Go to sets the radio to the frequency and the right mode.", k.muted())
+            v.col("list", ui.Box { w: .Fixed { pt: 460.0 } }) { mut v => spots(a, f, mut v) }
+        }
+        2 => modem_sheet(k, f, mut v)
+        3 => card_sheet(a, f, mut v)
+        4 => {
+            let s = f.snd
+            note(k, mut v, "why", "The usual values suit most radios. Lengthen the start if the first part of your packets gets lost.", k.muted())
+            snd_row(k, mut v, f.slot, "lead", "Start before a packet, ms", "TXDELAY", s.lead, SHORT)
+            snd_row(k, mut v, f.slot, "tail", "End after a packet, ms", "TXTAIL", s.tail, SHORT)
+            snd_row(k, mut v, f.slot, "slot", "Try to send every, ms", "SLOTTIME", s.slot, SHORT)
+            snd_row(k, mut v, f.slot, "persist", "Chance each time, of 255", "PERSIST", s.persist, SHORT)
+            form(k, mut v, "duplex", "Full duplex", "Sends while others send") { mut v => yes_no(k, mut v, s.duplex, .Snd { slot: f.slot, key: "duplex", text: "yes" }, .Snd { slot: f.slot, key: "duplex", text: "no" }) }
+        }
+        _ => more_sheet(a, f, mut v)
+    }
+}
+
+fn radio_sheet(a: App, f: Iface, mut v: ui.View<Msg>) {
+    let k = a.skin()
+    let s = f.snd
+    heading(k, mut v, "h1", "Find the radio automatically")
+    scan(a, mut v, f.slot)
+    line(k, mut v, "l")
+    heading(k, mut v, "h2", "Or set it by hand")
+    form(k, mut v, "ptt", "Who keys the radio", "Push-to-talk") { mut v =>
+        let list: Vec<(str, str)> = [("civ", "Icom CI-V"), ("yaesu", "Yaesu"), ("kenwood", "Kenwood"), ("ft817", "FT-817"), ("rigctl", "Hamlib"), ("vox", "VOX"), ("rts", "RTS line"), ("dtr", "DTR line")]
+        if !std.os.windows() { list.push(("cm108", "CM108")) }
+        choose(k, mut v, f.slot, "ptt", s.ptt, list, 4)
+        small(k, mut v, "what", match s.ptt {
+            "vox" => "The radio keys itself when it hears sound. No frequency display."
+            "rts" | "dtr" => "A control line of the serial port keys the radio."
+            "cm108" => "A pin of the USB sound chip keys the radio."
+            "rigctl" => "Hamlib's rigctld keys and tunes the radio."
+            _ => "Commands over the serial port key and tune the radio."
+        }, k.teal())
+    }
+    if s.ptt == "vox" { return }
+    if s.ptt == "rigctl" { snd_row(k, mut v, f.slot, "ptt_port", "Address", "Such as localhost:4532", s.ptt_port, LONG) }
+    else if s.ptt == "cm108" { snd_row(k, mut v, f.slot, "ptt_port", "Device", "Such as /dev/hidraw0", s.ptt_port, LONG) }
+    else {
+        pick_row(a, mut v, f.slot, "ptt_port", "Serial port", "Where the radio is connected", s.ptt_port, ports_of(a))
+        if s.tunes() {
+            snd_row(k, mut v, f.slot, "ptt_speed", "Speed in baud", "As set in the radio", s.ptt_speed, SHORT)
+        }
+    }
+    if s.ptt == "civ" { snd_row(k, mut v, f.slot, "ptt_arg", "CI-V address, hex", "94 for an IC-7300", s.ptt_arg, SHORT) }
+    if s.ptt == "kenwood" { snd_row(k, mut v, f.slot, "ptt_arg", "Command to send", "TX, or TX1 for the data socket", s.ptt_arg, SHORT) }
+    if s.ptt == "cm108" { snd_row(k, mut v, f.slot, "ptt_arg", "Pin (GPIO)", "Usually 3", s.ptt_arg, SHORT) }
+    if s.ptt != "rigctl" && s.ptt != "cm108" {
+        let line = s.ptt == "rts" || s.ptt == "dtr"
+        form(k, mut v, "flip", if line { "Line on while receiving" } else { "RTS line on" }, if line { "For reversed wiring" } else { "Some older radios need it" }) { mut v => yes_no(k, mut v, s.flip, .Snd { slot: f.slot, key: "flip", text: "yes" }, .Snd { slot: f.slot, key: "flip", text: "no" }) }
+    }
+}
+
+fn modem_sheet(k: Skin, f: Iface, mut v: ui.View<Msg>) {
+    let s = f.snd
+    let kind = s.spec().kind
+    form(k, mut v, "mode", "Kind of packet radio", "Sets the numbers below, too") { mut v =>
+        let list = aprs_core.modem_modes()
+        let n = 0u64
+        while n < list.len() {
+            let end = std.num.min(n + 2, list.len())
+            v.row_ix(n, ui.Box { gap: 6.0 }) { mut v =>
+                for i in n..end { v.col_ix(i, ui.Box { w: .Hug }) { mut v => button(k, mut v, "b", list[i].title, s.mode == list[i].word, .SoundMode { slot: f.slot, word: list[i].word.clone() }) } }
+            }
+            n = end
+        }
+    }
+    if kind == .Fsk { note(k, mut v, "fsk", "Needs a radio with a 9600 data port and a flat sound card; a microphone socket will not do.", k.accent()) }
+    snd_row(k, mut v, f.slot, "bps", "Speed, bits per second", "", s.bps, SHORT)
+    if kind == .Afsk {
+        snd_row(k, mut v, f.slot, "mark", "Mark tone, Hz", "", s.mark, SHORT)
+        snd_row(k, mut v, f.slot, "space", "Space tone, Hz", "", s.space, SHORT)
+        snd_row(k, mut v, f.slot, "decoders", "Decoders side by side", "1 to 15; more forgive a wrong dial", s.decoders, SHORT)
+        snd_row(k, mut v, f.slot, "step", "Distance between them, Hz", "", s.step, SHORT)
+    } else if kind != .Fsk { snd_row(k, mut v, f.slot, "mark", "Carrier, Hz", "", s.mark, SHORT) }
+    // Below the fields, so that they stay put while one is being typed in.
+    let fault = s.spec().fault()
+    if !fault.is_empty() { note(k, mut v, "fault", "Cannot be used: ${fault}", k.red()) }
+}
+
+fn card_sheet(a: App, f: Iface, mut v: ui.View<Msg>) {
+    let k = a.skin()
+    let s = f.snd
+    let afsk = s.spec().kind == .Afsk
+    heading(k, mut v, "h1", "From the radio")
+    pick_row(a, mut v, f.slot, "input", "Sound card", "Hears the radio", f.host, cards_of(a.ears))
+    form(k, mut v, "ear", "Side", "") { mut v => choose(k, mut v, f.slot, "ear", s.ear, [("mono", "Mono"), ("left", "Left"), ("right", "Right")], 3) }
+    line(k, mut v, "l1")
+    heading(k, mut v, "h2", "To the radio")
+    pick_row(a, mut v, f.slot, "output", "Sound card", "Goes on the air", s.output, cards_of(a.mouths))
+    form(k, mut v, "mouth", "Side", "") { mut v => choose(k, mut v, f.slot, "mouth", s.mouth, [("both", "Both"), ("left", "Left"), ("right", "Right")], 3) }
+    snd_row(k, mut v, f.slot, "level", "Level, percent", "Just below where ALC moves", s.level, SHORT)
+    if afsk { snd_row(k, mut v, f.slot, "tilt", "Space louder than mark, dB", "", s.tilt, SHORT) }
+    form(k, mut v, "test", "Level test", "Transmits for 5 seconds") { mut v =>
+        v.row("tone", ui.Box { gap: 6.0 }) { mut v =>
+            if afsk {
+                press(k, mut v, "t0", "Mark", .Tone { slot: f.slot, which: 0 })
+                press(k, mut v, "t1", "Space", .Tone { slot: f.slot, which: 1 })
+            }
+            press(k, mut v, "t2", if afsk { "Both" } else { "Flags" }, .Tone { slot: f.slot, which: 2 })
+            press(k, mut v, "t3", "End", .Tone { slot: f.slot, which: 9 })
+        }
+    }
+    line(k, mut v, "l2")
+    heading(k, mut v, "h3", "To your ears")
+    pick_row(a, mut v, f.slot, "speaker", "Sound card", "Never the one to the radio", s.speaker, cards_of(a.mouths))
+    form(k, mut v, "mon", "Monitor", "Plays what the radio hears") { mut v => monitor(a, f, mut v) }
+    line(k, mut v, "l3")
+    snd_row(k, mut v, f.slot, "rate", "Samples per second", "48000 suits nearly all", s.rate, SHORT)
+}
+
+/// What every interface has at the end of its settings.
+fn last_rows(k: Skin, f: Iface, mut v: ui.View<Msg>) {
+    form(k, mut v, "on", "Starts with Connect", "") { mut v => yes_no(k, mut v, f.on, .StartsOn { slot: f.slot, on: true }, .StartsOn { slot: f.slot, on: false }) }
+    line(k, mut v, "lr")
+    press(k, mut v, "del", "Remove this interface", .Remove { slot: f.slot })
+}
+
+fn more_sheet(a: App, f: Iface, mut v: ui.View<Msg>) {
+    let k = a.skin()
+    link_row(k, mut v, f.slot, "path", "Digipeater path", if f.hf() { "None on short wave" } else { "Usually WIDE1-1,WIDE2-1" }, f.extra, .Extra, LONG)
+    if f.hf() && !f.extra.trim().is_empty() {
+        note(k, mut v, "hfp", "Short wave needs no digipeater path: many stations pass on what they hear, and it makes each packet longer.", k.accent())
+        press(k, mut v, "hfc", "Clear the path", .ClearPath { slot: f.slot })
+    }
+    last_rows(k, f, mut v)
+}
+
+/// The settings of everything that is no sound modem.
+fn link_sheet(a: App, f: Iface, mut v: ui.View<Msg>) {
+    let k = a.skin()
+    note(k, mut v, "what", f.proto.about(), k.muted())
+    if f.proto == .Weather { form(k, mut v, "make", "Make", "Press for the next one") { mut v => press(k, mut v, "b", "${make_title(f.chan)}  ▸", .NextMake { slot: f.slot }) } }
+    let host = if f.proto == .Kernel { "Network interface" } else if f.local() { "File" } else if f.chan == "ecowitt" { "Address of the gateway" } else if f.proto == .Internet { "Server" } else { "Host or serial port" }
+    if f.proto != .Internet && f.proto != .Kernel && !f.local() {
+        // A name of the network or a port from the list.
+        pick_row(a, mut v, f.slot, "host", host, if std.os.windows() { "Such as localhost or COM3" } else { "Such as localhost or /dev/ttyUSB0" }, f.host, ports_of(a))
+        if f.serial() || a.picking == "host" { note(k, mut v, "care", "Opening a port can key a radio whose push-to-talk is on RTS or DTR. Do not choose a radio's control port.", k.red()) }
+    } else { link_row(k, mut v, f.slot, "host", host, "", f.host, .Host, LONG) }
+    if !f.local() { link_row(k, mut v, f.slot, "port", if f.serial() { "Speed in baud" } else { "Port" }, "", f.port, .Port, SHORT) }
+    if f.proto == .Text {
+        form(k, mut v, "gps", "GPS on the same port", "") { mut v =>
+            v.row("g", ui.Box { gap: 6.0 }) { mut v =>
+                button(k, mut v, "g0", "None", f.chan != "gps" && f.chan != "hsp", .GpsBy { slot: f.slot, how: "0" })
+                button(k, mut v, "g1", "At the TNC", f.chan == "gps", .GpsBy { slot: f.slot, how: "gps" })
+                button(k, mut v, "g2", "HSP cable", f.chan == "hsp", .GpsBy { slot: f.slot, how: "hsp" })
+            }
+        }
+    }
+    if f.proto == .Internet { link_row(k, mut v, f.slot, "filter", "Filter", "r/latitude/longitude/km", f.extra, .Extra, LONG) }
+    if f.proto.radio() { link_row(k, mut v, f.slot, "path", "Digipeater path", "Usually WIDE1-1,WIDE2-1", f.extra, .Extra, LONG) }
+    if f.proto == .Kiss || f.proto == .Agwpe { link_row(k, mut v, f.slot, "chan", "Radio channel", "0 for the first", f.chan, .Chan, SHORT) }
+    last_rows(k, f, mut v)
+}
+
+fn Proto.about(p: Proto) -> str {
+    match p {
+        .Sound => "A radio at the sound card. Meghdoot is the modem; no TNC is needed."
+        .Kiss => "A TNC or a program such as Direwolf that speaks KISS."
+        .Agwpe => "A program with an AGWPE port, such as Direwolf or Soundmodem."
+        .Text => "An older TNC with a command prompt, on a serial port."
+        .Gps => "A GPS receiver on a serial port, or gpsd on the network."
+        .Weather => "A weather station, or a file with its readings."
+        .Internet => "APRS-IS, the network that connects stations all over the world."
+        .Kernel => "An AX.25 network interface of Linux."
+    }
+}
+
+fn add_sheet(a: App, mut v: ui.View<Msg>) {
+    let k = a.skin()
+    heading(k, mut v, "h1", "Find a radio automatically")
+    scan(a, mut v, SLOTS)
+    line(k, mut v, "l")
+    heading(k, mut v, "h2", "Or choose what to add")
+    for (i, p) in [(0u64, Proto.Sound), (1, .Internet), (2, .Gps), (3, .Kiss), (4, .Agwpe), (5, .Text), (6, .Weather), (7, .Kernel)] {
+        if p == .Kernel && std.os.windows() { continue }
+        v.row_ix(i, ui.Box { w: .Fill, gap: 14.0, align: .Center }) { mut v =>
+            v.col("b", ui.Box { w: .Fixed { pt: 150.0 } }) { mut v => press(k, mut v, "add", p.title(), .Add { proto: p }) }
+            small(k, mut v, "t", p.about(), k.muted())
+        }
+    }
+}
+
+fn relay_sheet(a: App, mut v: ui.View<Msg>) {
+    let k = a.skin()
+    heading(k, mut v, "h1", "iGate")
+    note(k, mut v, "n1", "Connects radio and internet. It also needs sending switched on for the side it sends to.", k.muted())
+    form(k, mut v, "g1", "From the air to the internet", "${a.gate.to_net} packets so far") { mut v => yes_no(k, mut v, a.set.gate_net, .GateNet { on: true }, .GateNet { on: false }) }
+    form(k, mut v, "g2", "Messages to the air", "${a.gate.to_air} packets so far") { mut v => yes_no(k, mut v, a.set.gate_air, .GateAir { on: true }, .GateAir { on: false }) }
+    line(k, mut v, "l")
+    heading(k, mut v, "h2", "Digipeater")
+    note(k, mut v, "n2", "Repeats on the radio what it hears there. Needs a sound modem, KISS, AGWPE or AX.25 with sending on; never on short wave.", k.muted())
+    form(k, mut v, "d", "Repeat", "${a.digi.repeated} packets so far") { mut v =>
+        v.row("r", ui.Box { gap: 6.0 }) { mut v =>
+            button(k, mut v, "d0", "Nothing", a.set.digi == "no", .Digi { mode: "no" })
+            button(k, mut v, "d1", "My call", a.set.digi == "own", .Digi { mode: "own" })
+            button(k, mut v, "d2", "Fill-in", a.set.digi == "fill", .Digi { mode: "fill" })
+            button(k, mut v, "d3", "Wide", a.set.digi == "wide", .Digi { mode: "wide" })
+        }
+        small(k, mut v, "w", if a.set.digi == "own" { "Packets that name my callsign." } else if a.set.digi == "fill" { "WIDE1-1. Right for most home stations." } else if a.set.digi == "wide" { "Up to WIDE3-3. Only for high places." } else { "The digipeater is off." }, k.teal())
+    }
+}
+
+fn setup_sheet(a: App, mut v: ui.View<Msg>) {
+    let k = a.skin()
+    match a.sheet {
+        0 => {
+            set_row(k, mut v, "call", "My callsign", "With SSID, if any", a.set.call, .Call, 160.0)
+            set_row(k, mut v, "lat", "Latitude", "Degrees north", a.set.lat, .Lat, 160.0)
+            set_row(k, mut v, "lon", "Longitude", "Degrees east", a.set.lon, .Lon, 160.0)
+            form(k, mut v, "here", "From the map", "") { mut v => press(k, mut v, "b", "Use the middle of the map", .HomeHere) }
+            if a.home() is .Some((lat, lon)) { form(k, mut v, "loc", "Locator", "") { mut v => small(k, mut v, "t", "${aprs_core.locator(lat, lon)}${if a.set.home() is .None { ", from the GPS" } else { "" }}", k.teal()) } }
+            set_row(k, mut v, "sym", "Symbol", "Two characters; /- is a house", a.set.symbol, .Symbol, SHORT)
+            set_row(k, mut v, "com", "Comment", "Sent with each position", a.set.comment, .Comment, LONG)
+        }
+        1 => {
+            heading(k, mut v, "h1", "On the move")
+            form(k, mut v, "track", "Send while moving", "Needs a GPS") { mut v => yes_no(k, mut v, a.set.track, .Track { on: true }, .Track { on: false }) }
+            note(k, mut v, "t1", "Every 30 s when walking, 10 s from 15 km/h, 5 s from 40 km/h, 1 s from 80 km/h. On short wave every 10 minutes at most.", k.muted())
+            set_row(k, mut v, "air", "On radio, seconds between", "10 or more", a.set.air_every, .AirEvery, SHORT)
+            small(k, mut v, "now", if a.fix.ok && a.now < a.fix_at + 5000000000 { if a.motion.moving { "Moving, ${a.fix.kmh.round().to_u64()} km/h, every ${aprs_core.report_every(a.fix.kmh)} s, ${a.reports} sent" } else { "Standing still, ${a.reports} sent" } } else { "No GPS position" }, k.teal())
+            line(k, mut v, "l")
+            heading(k, mut v, "h2", "At rest")
+            form(k, mut v, "rest", "Send regularly", "") { mut v => yes_no(k, mut v, a.set.rest, .Rest { on: true }, .Rest { on: false }) }
+            set_row(k, mut v, "reste", "Minutes between", "10 or more", a.set.rest_every, .RestEvery, SHORT)
+        }
+        2 => {
+            form(k, mut v, "tell", "Send these details", "After each position I send") { mut v => yes_no(k, mut v, a.set.tell, .Tell { on: true }, .Tell { on: false }) }
+            set_row(k, mut v, "op", "Operator name", "", a.set.operator, .Operator, LONG)
+            set_row(k, mut v, "town", "Town (QTH)", "", a.set.town, .Town, LONG)
+            set_row(k, mut v, "radio", "Radio", "", a.set.radio, .Radio, LONG)
+            set_row(k, mut v, "ant", "Antenna", "", a.set.antenna, .Antenna, LONG)
+            set_row(k, mut v, "watts", "Power, watts", "", a.set.watts, .Watts, SHORT)
+            set_row(k, mut v, "height", "Antenna height, metres", "Above the surroundings", a.set.height, .Height, SHORT)
+            set_row(k, mut v, "gain", "Antenna gain, dB", "", a.set.gain, .Gain, SHORT)
+            set_row(k, mut v, "beam", "Beam direction, degrees", "Empty for all round", a.set.beam, .Beam, SHORT)
+            line(k, mut v, "l")
+            small(k, mut v, "sent", "Send my position will send:", k.muted())
+            note(k, mut v, "sent1", if a.set.remark().is_empty() { "position only" } else { "position, ${a.set.remark()}" }, k.ink())
+            if a.set.tell && !a.set.about().is_empty() { note(k, mut v, "sent2", "status, ${a.set.about()[1..]}", k.ink()) }
+            if a.set.tell && !a.set.phg().is_empty() { note(k, mut v, "sent3", "${a.set.phg()} means ${aprs_core.phg_words(a.set.phg())}", k.faint()) }
+        }
+        3 => {
+            form(k, mut v, "theme", "Colours", "Auto follows the computer") { mut v =>
+                v.row("r", ui.Box { gap: 6.0 }) { mut v =>
+                    button(k, mut v, "dark", "Dark", a.set.theme == "dark", .Theme { name: "dark" })
+                    button(k, mut v, "light", "Light", a.set.theme == "light", .Theme { name: "light" })
+                    button(k, mut v, "auto", "Auto", a.set.theme == "auto", .Theme { name: "auto" })
+                }
+            }
+            form(k, mut v, "size", "Text", "Ctrl + and Ctrl − do it, too") { mut v =>
+                v.row("r", ui.Box { gap: 6.0 }) { mut v =>
+                    button(k, mut v, "normal", "Normal", !a.set.large, .Large { on: false })
+                    button(k, mut v, "large", "Large", a.set.large, .Large { on: true })
+                }
+            }
+        }
+        _ => log_sheet(a, mut v)
+    }
+}
+
+fn log_sheet(a: App, mut v: ui.View<Msg>) {
+    let k = a.skin()
+    form(k, mut v, "log", "A file for each day", "") { mut v => yes_no(k, mut v, a.set.log, .LogOn { on: true }, .LogOn { on: false }) }
+    form(k, mut v, "kind", "Database", "") { mut v =>
+        v.row("r", ui.Box { gap: 6.0 }) { mut v =>
+            button(k, mut v, "k0", "Off", a.set.db_kind == "no", .UseDb { kind: "no" })
+            button(k, mut v, "k1", "SQLite", a.set.db_kind == "sqlite", .UseDb { kind: "sqlite" })
+            button(k, mut v, "k2", "PostgreSQL", a.set.db_kind == "postgres", .UseDb { kind: "postgres" })
+            button(k, mut v, "k3", "MySQL", a.set.db_kind == "mysql", .UseDb { kind: "mysql" })
+        }
+        if a.set.db_kind == "sqlite" { small(k, mut v, "own", "Built in; one file, aprs.db", k.faint()) }
+        if a.set.db_kind == "postgres" { small(k, mut v, "pw", "Needs psql. The password belongs in ~/.pgpass", k.faint()) }
+        if a.set.db_kind == "mysql" { small(k, mut v, "pw", "Needs mysql. The password belongs in ~/.my.cnf", k.faint()) }
+    }
+    if a.set.db_kind == "postgres" || a.set.db_kind == "mysql" { set_row(k, mut v, "to", "Server", "host=... user=... dbname=...", a.set.db_to, .DbTo, LONG) }
+    if a.set.db_kind == "sqlite" { set_row(k, mut v, "back", "Hours to bring back", "Stations, at the start", a.set.restore, .Restore, SHORT) }
+    set_row(k, mut v, "days", "Days to keep", "Files and SQLite; 0 for ever", a.set.log_days, .LogDays, SHORT)
+    small(k, mut v, "state", "Now: ${a.kept}", k.teal())
+    note(k, mut v, "where", "Folder: ${a.folder}", k.faint())
+}
