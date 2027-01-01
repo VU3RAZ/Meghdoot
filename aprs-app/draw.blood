@@ -378,6 +378,22 @@ test "points of the compass" {
     assert compass_point(0.0) == "N" && compass_point(22.0) == "N" && compass_point(23.0) == "NE" && compass_point(84.4) == "E" && compass_point(225.0) == "SW" && compass_point(359.9) == "N"
 }
 
+/// What the user has changed but not put to use, and a radio that nobody keys.
+fn unsaved(k: Skin, f: Iface, s: State, mut v: ui.View<Msg>) {
+    let now = f.gist()
+    let idle = s.wanted && s.used != now
+    if idle || s.kept != now {
+        v.row("unsaved", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            say_text(k, mut v, "t", if idle { "Changed, not in use yet" } else { "Changed, not saved yet" }, if idle { k.red() } else { k.accent() }, 0.95)
+            main_key(k, mut v, "save", "Save", .Save)
+        }
+    }
+    if f.send && f.better() is .Some((_, name)) {
+        wrapped(k, mut v, "vox", "Meghdoot does not key this radio: with VOX the radio has to do that itself.", k.red())
+        press(k, mut v, "key", "Key it by ${name}", .KeyIt { slot: f.slot })
+    }
+}
+
 /// The radio's name, and the frequency and mode on its dial.
 fn radio_line(k: Skin, f: Iface, s: State, mut v: ui.View<Msg>) {
     if !f.snd.radio.is_empty() { small(k, mut v, "radio", f.snd.radio, k.accent()) }
@@ -481,6 +497,7 @@ fn ports(a: App, mut v: ui.View<Msg>) {
                     if f.proto == .Internet || f.proto.radio() { sign(k, mut v, "tx", "TX", a.now < s.tx, k.tx()) }
                     press(k, mut v, "fold", if f.folded { "▸" } else { "▾" }, .Fold { slot: f.slot })
                 }
+                unsaved(k, f, s, mut v)
                 if f.folded {
                     small(k, mut v, "state", state_text(a, f), if s.up { k.teal() } else { k.faint() })
                     if f.proto == .Sound { radio_line(k, f, s, mut v) }

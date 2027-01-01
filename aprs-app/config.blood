@@ -163,6 +163,41 @@ pub fn next_make(kind: str) -> str {
     MAKES[1].0.clone()
 }
 
+/// Everything about an interface that counts only once it is started again; the monitor and the frequency act at once.
+pub fn Iface.gist(f: Iface) -> str {
+    let s = Sound { monitor: false, volume: "", speaker: "", freq: "", ..f.snd.clone() }
+    "${f.host}|${f.port}|${f.chan}|${yes(f.send)}|${f.extra}${if f.proto == .Sound { "|${s.to_text()}" } else { "" }}"
+}
+
+/// How Meghdoot itself can key the radio that the scan found, though VOX is chosen: the word for it and its name.
+pub fn Iface.better(f: Iface) -> Option<(str, str)> {
+    let s = f.snd
+    if f.proto != .Sound || s.ptt != "vox" || s.radio.is_empty() || s.ptt_port.trim().is_empty() { return .None }
+    if s.radio.starts_with("Yaesu FT-817") { return .Some(("ft817", "FT-817 commands")) }
+    if s.radio.starts_with("Yaesu") { return .Some(("yaesu", "Yaesu commands")) }
+    if s.radio.starts_with("Kenwood") || s.radio.starts_with("Elecraft") { return .Some(("kenwood", "Kenwood commands")) }
+    if s.ptt_arg.trim().is_empty() { .None } else { .Some(("civ", "CI-V")) }
+}
+
+test "changed and better" {
+    let f = Iface.new(0, .Sound)
+    let was = f.gist()
+    f.snd.volume = "80"
+    f.snd.monitor = true
+    f.snd.freq = "7.1"
+    f.folded = true
+    assert f.gist() == was && f.better() is .None
+    f.snd.radio = "Icom IC-7300"
+    f.snd.ptt_port = "/dev/ttyUSB0"
+    f.snd.ptt_arg = "94"
+    assert f.gist() != was && f.better() == .Some(("civ", "CI-V"))
+    f.snd.ptt = "civ"
+    assert f.better() is .None
+    f.snd.ptt = "vox"
+    f.snd.radio = "Yaesu FT-817, FT-857 or FT-897"
+    assert f.better() == .Some(("ft817", "FT-817 commands"))
+}
+
 /// The digipeater path that suits most stations on VHF.
 const USUAL_PATH: str = "WIDE1-1,WIDE2-1"
 

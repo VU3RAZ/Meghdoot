@@ -63,6 +63,8 @@ pub enum Msg {
     Large { on: bool }
     ToggleSignal { slot: u64 }
     ClearPath { slot: u64 }
+    /// Push-to-talk by the radio's own commands instead of VOX.
+    KeyIt { slot: u64 }
     ToggleSpots { slot: u64 }
     Fold { slot: u64 }
     Scan { rts: bool }
@@ -87,8 +89,9 @@ pub enum Msg {
 
 /// What an interface is doing.
 /// `open`, `signal` and `spots`: what its card shows, the settings among it.
+/// `used` and `kept`: the settings it was started with, and those in the file.
 /// `tx` and `rx`: until when the lamps are lit. `sent`: the last position on short wave; `owed`: where we stopped is still to be told there.
-pub struct State { wanted: bool, up: bool, ready: bool, text: str, packets: u64, tx: u64, rx: u64, scope: Option<aprs_core.Scope>, dial: u64, mode: str, dialled: str, sent: u64, owed: bool, open: bool, signal: bool, spots: bool }
+pub struct State { wanted: bool, up: bool, ready: bool, text: str, packets: u64, tx: u64, rx: u64, scope: Option<aprs_core.Scope>, dial: u64, mode: str, dialled: str, sent: u64, owed: bool, open: bool, signal: bool, spots: bool, used: str, kept: str }
 
 pub struct App {
     set: Settings
@@ -197,7 +200,8 @@ const SECOND: u64 = 1000000000
 
 pub fn App.new(move set: Settings, move map: MapData, move icons: Icons) -> App {
     let states: Vec<State> = []
-    for _ in 0..SLOTS { states.push(State { wanted: false, up: false, ready: false, text: "stopped", packets: 0, tx: 0, rx: 0, scope: .None, dial: 0, mode: "", dialled: "", sent: 0, owed: false, open: false, signal: true, spots: false }) }
+    for _ in 0..SLOTS { states.push(State { wanted: false, up: false, ready: false, text: "stopped", packets: 0, tx: 0, rx: 0, scope: .None, dial: 0, mode: "", dialled: "", sent: 0, owed: false, open: false, signal: true, spots: false, used: "", kept: "" }) }
+    for f in set.ifaces { if f.slot < SLOTS { states[f.slot].kept = f.gist() } }
     let a = App {
         set: move set, db: aprs_core.Db.new(), map: move map, icons: move icons, tab: .Stations,
         states: states, gate: aprs_core.Gate.new(), ports: [], looked: false, ears: [], mouths: [],
@@ -558,6 +562,7 @@ fn App.start(mut a: App, i: u64, links: Vec<std.sync.Channel<Cmd>>) {
     let chan = std.num.parse_u64(f.chan.trim()) ?? 0
     a.note = ""
     a.states[f.slot].wanted = true
+    a.states[f.slot].used = f.gist()
     a.states[f.slot].scope = .None
     a.begun = a.now
     // Nobody listens on a card that now leads to a transmitter.
@@ -575,6 +580,7 @@ fn App.start(mut a: App, i: u64, links: Vec<std.sync.Channel<Cmd>>) {
 /// The card of a slot as a new interface finds it.
 fn App.fresh(mut a: App, slot: u64) {
     a.states[slot].open = false
+    a.states[slot].kept = ""
     a.states[slot].signal = true
     a.states[slot].spots = false
     a.states[slot].dial = 0
@@ -968,6 +974,7 @@ fn App.update(mut a: App, move msg: Msg, links: Vec<std.sync.Channel<Cmd>>, even
             if std.bytes.rfind_byte(std.bytes.of_str(path), 47u8) is .Some(cut) { let _ = try std.sys.Fs.make_dir_all(path[0..cut]) }
             let r = try std.sys.write_text(path, a.set.to_text())
             a.note = if r.is_ok() { "Saved" } else { "Could not save ${config_path()}" }
+            if r.is_ok() { for f in a.set.ifaces { a.states[f.slot].kept = f.gist() } }
             if r.is_ok() { a.restart(links); a.note = "Saved"; a.apply = true }
         }
         .Fold { slot } => {
@@ -988,6 +995,14 @@ fn App.update(mut a: App, move msg: Msg, links: Vec<std.sync.Channel<Cmd>>, even
                 a.states[slot].dial = 0
                 a.states[slot].dialled = "Setting the radio to ${mhz(hz)} MHz"
                 let _ = links[slot].send(Cmd.Tune { snd: a.set.ifaces[i].snd.clone(), hz: hz })
+            }
+        }
+        .KeyIt { slot } => {
+            if a.iface(slot) is .Some(i) {
+                if a.set.ifaces[i].better() is .Some((word, _)) {
+                    a.set.ifaces[i].snd.ptt = word
+                    if a.states[slot].wanted { a.start(i, links) }
+                }
             }
         }
         .ClearPath { slot } => { if a.iface(slot) is .Some(i) { a.set.ifaces[i].extra = ""; a.note = "Press Save to keep it" } }
