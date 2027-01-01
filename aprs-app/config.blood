@@ -82,11 +82,15 @@ pub struct Sound {
     freq: str
     /// The radio as the scan named it.
     radio: str
+    /// What the radio hears is played on `speaker`, `volume` percent as loud.
+    monitor: bool
+    volume: str
+    speaker: str
 }
 
 pub fn Sound.default() -> Sound {
     Sound { mode: "1200", bps: "1200", mark: "1200", space: "2200", rate: "48000", decoders: "1", step: "30", ear: "mono", output: "default", mouth: "both", level: "50", tilt: "0",
-        ptt: "vox", ptt_port: "", ptt_speed: "19200", ptt_arg: "", flip: false, lead: "300", tail: "50", slot: "100", persist: "63", duplex: false, freq: "", radio: "" }
+        ptt: "vox", ptt_port: "", ptt_speed: "19200", ptt_arg: "", flip: false, lead: "300", tail: "50", slot: "100", persist: "63", duplex: false, freq: "", radio: "", monitor: false, volume: "50", speaker: "default" }
 }
 
 /// Takes the numbers of a mode.
@@ -116,6 +120,7 @@ pub fn Sound.get(s: Sound, k: str) -> str {
         "step" => s.step.clone(), "ear" => s.ear.clone(), "output" => s.output.clone(), "mouth" => s.mouth.clone(), "level" => s.level.clone(), "tilt" => s.tilt.clone()
         "ptt" => s.ptt.clone(), "ptt_port" => s.ptt_port.clone(), "ptt_speed" => s.ptt_speed.clone(), "ptt_arg" => s.ptt_arg.clone(), "flip" => yes(s.flip), "lead" => s.lead.clone()
         "tail" => s.tail.clone(), "slot" => s.slot.clone(), "persist" => s.persist.clone(), "duplex" => yes(s.duplex), "freq" => s.freq.clone(), "radio" => s.radio.clone()
+        "monitor" => yes(s.monitor), "volume" => s.volume.clone(), "speaker" => s.speaker.clone()
         _ => ""
     }
 }
@@ -125,10 +130,11 @@ pub fn Sound.put(mut s: Sound, k: str, v: str) {
         "step" => s.step = v.clone(), "ear" => s.ear = v.clone(), "output" => s.output = v.clone(), "mouth" => s.mouth = v.clone(), "level" => s.level = v.clone(), "tilt" => s.tilt = v.clone()
         "ptt" => s.ptt = v.clone(), "ptt_port" => s.ptt_port = v.clone(), "ptt_speed" => s.ptt_speed = v.clone(), "ptt_arg" => s.ptt_arg = v.clone(), "flip" => s.flip = v == "yes", "lead" => s.lead = v.clone()
         "tail" => s.tail = v.clone(), "slot" => s.slot = v.clone(), "persist" => s.persist = v.clone(), "duplex" => s.duplex = v == "yes", "freq" => s.freq = v.clone(), "radio" => s.radio = v.clone()
+        "monitor" => s.monitor = v == "yes", "volume" => s.volume = v.clone(), "speaker" => s.speaker = v.clone()
         _ => {}
     }
 }
-const SOUND_KEYS: [str; 24] = ["mode", "bps", "mark", "space", "rate", "decoders", "step", "ear", "output", "mouth", "level", "tilt", "ptt", "ptt_port", "ptt_speed", "ptt_arg", "flip", "lead", "tail", "slot", "persist", "duplex", "freq", "radio"]
+const SOUND_KEYS: [str; 27] = ["mode", "bps", "mark", "space", "rate", "decoders", "step", "ear", "output", "mouth", "level", "tilt", "ptt", "ptt_port", "ptt_speed", "ptt_arg", "flip", "lead", "tail", "slot", "persist", "duplex", "freq", "radio", "monitor", "volume", "speaker"]
 
 fn Sound.to_text(s: Sound) -> str {
     let out = ""
@@ -192,6 +198,61 @@ test "manners on short wave" {
     assert !Iface.new(0, .Kiss).hf()
     let t = 5000000000u64
     assert hf_ripe(0, t) && !hf_ripe(t, t + 599 * 1000000000) && hf_ripe(t, t + 600 * 1000000000)
+}
+
+/// Percent, 200 at most: twice as loud as it came in.
+pub fn Sound.loudness(s: Sound) -> u64 { std.num.min(std.num.parse_u64(s.volume.trim()) ?? 50, 200) }
+
+/// The number of the interface as the cards show it, from 1; 0 if there is none in that slot.
+pub fn Settings.number(s: Settings, slot: u64) -> u64 {
+    for i in 0..s.ifaces.len() { if s.ifaces[i].slot == slot { return i + 1 } }
+    0
+}
+
+/// What is wrong with playing the radio on the speaker chosen for it; empty if nothing.
+/// Sound that reaches a transmitter could key it.
+pub fn Settings.howl(s: Settings, f: Iface) -> str {
+    let to = f.snd.speaker.trim()
+    if to.is_empty() { return "Choose a sound card to listen on" }
+    for g in s.ifaces {
+        if g.proto == .Sound && g.send && g.snd.output.trim() == to { return "Interface ${s.number(g.slot)} sends to its radio through this sound card. Choose another one to listen on" }
+    }
+    ""
+}
+
+/// What two sound modems cannot share; empty if all is well.
+pub fn Settings.clash(s: Settings, f: Iface) -> str {
+    if f.proto != .Sound { return "" }
+    for g in s.ifaces {
+        if g.proto != .Sound || g.slot == f.slot { continue }
+        let n = s.number(g.slot)
+        if f.snd.ptt != "vox" && g.snd.ptt != "vox" && !f.snd.ptt_port.trim().is_empty() && f.snd.ptt_port.trim() == g.snd.ptt_port.trim() { return "Interface ${n} uses the same push-to-talk port." }
+        // These cards open only once; "default" and other shared ones more often.
+        if f.host.starts_with("plughw:") && f.host.trim() == g.host.trim() { return "Interface ${n} listens to the same sound card, which can be opened only once." }
+        if f.send && g.send && f.snd.output.starts_with("plughw:") && f.snd.output.trim() == g.snd.output.trim() { return "Interface ${n} sends to the same sound card, which can be opened only once." }
+    }
+    ""
+}
+
+test "two sound modems" {
+    let s = Settings.default()
+    s.ifaces = [Iface.new(0, .Gps), Iface.new(2, .Sound), Iface.new(1, .Sound)]
+    assert s.number(2) == 2 && s.number(1) == 3 && s.number(5) == 0
+    assert s.clash(s.ifaces[1]).is_empty() && s.howl(s.ifaces[1]).is_empty()
+    s.ifaces[2].send = true
+    assert s.howl(s.ifaces[1]).starts_with("Interface 3 ")
+    s.ifaces[1].snd.speaker = "plughw:CARD=PC,DEV=0"
+    assert s.howl(s.ifaces[1]).is_empty()
+    s.ifaces[1].host = "plughw:CARD=A,DEV=0"
+    s.ifaces[2].host = "plughw:CARD=A,DEV=0"
+    assert s.clash(s.ifaces[1]).starts_with("Interface 3 listens") && s.clash(s.ifaces[0]).is_empty()
+    // Every modem keeps its own.
+    s.ifaces[1].choose("300")
+    s.ifaces[1].snd.monitor = true
+    s.ifaces[1].snd.volume = "250"
+    let t = Settings.parse(s.to_text())
+    assert t.ifaces[1].snd.mode == "300" && t.ifaces[2].snd.mode == "1200" && t.ifaces[1].snd.monitor && !t.ifaces[2].snd.monitor
+    assert t.ifaces[1].snd.loudness() == 200 && t.ifaces[2].snd.loudness() == 50 && t.ifaces[1].snd.speaker == "plughw:CARD=PC,DEV=0"
 }
 
 /// Neither a network address nor a serial port.

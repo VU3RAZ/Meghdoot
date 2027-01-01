@@ -11,6 +11,8 @@ pub enum Cmd {
     Send { line: Vec<u8> }
     /// A few seconds of tone from the sound modem: the first, the second, or both in turn.
     Tone { which: u64 }
+    /// Plays on a sound card what the modem hears, or ends it; `volume` in percent.
+    Listen { on: bool, volume: u64, card: str }
     /// Sets the radio to a frequency; `snd` says how it is connected.
     Tune { snd: Sound, hz: u64 }
     Quit
@@ -64,7 +66,7 @@ pub fn network(slot: u64, cmds: std.sync.Channel<Cmd>, out: std.sync.Channel<Eve
                 .Start { job } => { want = .Some(job.clone()); wait_ms = 0 }
                 .Stop => { want = .None; say(out, slot, false, false, "stopped") }
                 .Tune { snd, hz } => tune_once(slot, snd, hz, out)
-                .Send { .. } | .Tone { .. } => {}
+                .Send { .. } | .Tone { .. } | .Listen { .. } => {}
                 .Quit => return
             }
             .Err(.Closed) => return
@@ -212,7 +214,7 @@ fn watch_file(slot: u64, job: Job, cmds: std.sync.Channel<Cmd>, out: std.sync.Ch
                 .Start { job: next } => return .Again { job: next.clone() }
                 .Stop => return .Stop
                 .Quit => return .Quit
-                .Send { .. } | .Tone { .. } | .Tune { .. } => {}
+                .Send { .. } | .Tone { .. } | .Listen { .. } | .Tune { .. } => {}
             }
             .Err(.Closed) => return .Quit
             .Err(.Timeout) => {}
@@ -274,7 +276,7 @@ fn talk(slot: u64, job: Job, link: Line, cmds: std.sync.Channel<Cmd>, out: std.s
                 .Start { job: next } => return .Again { job: next.clone() }
                 .Stop => return .Stop
                 .Quit => return .Quit
-                .Tone { .. } | .Tune { .. } => {}
+                .Tone { .. } | .Listen { .. } | .Tune { .. } => {}
                 .Send { line } => {
                     if job.send {
                         if !send_line(job, link, line, mut typed) { return .Lost { why: "connection lost" } }

@@ -89,6 +89,13 @@ far off the last one was.
 - **Level:** receiving, a last packet of 20 to 80 % is good. For sending use the level test: turn up the output until the radio
   is fully driven, then back; on SSB the ALC must not move. Switch the radio's speech processor off.
 
+Every interface has a number, and its own settings: several can be open at once, and a change goes to that interface only.
+If two sound modems want the same sound card or push-to-talk port, the cards say so.
+
+The **Monitor** key plays what the radio hears on the computer's speaker while the modem decodes. Volume and key act at once;
+Save keeps them. The sound card for it is under Settings, "Monitor: where you listen". It never plays into a card that leads
+to a transmitter, and is silent while Meghdoot sends.
+
 The **Signal** key shows what the modem hears: for AFSK a spectrum with the two tones marked, for PSK the constellation of
 the phase steps, for G3RUH the eye. The last two stay as they were at the last packet.
 

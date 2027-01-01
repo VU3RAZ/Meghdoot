@@ -19,6 +19,8 @@ pub enum Msg {
     Disconnect
     Show { tab: Tab }
     Edit { field: Field, text: str }
+    /// For the interface in `slot`, like all below that name one.
+    Set { slot: u64, field: Field, text: str }
     Quit
     Add { proto: Proto }
     Open { slot: u64 }
@@ -32,10 +34,11 @@ pub enum Msg {
     FindPorts
     FindCards
     /// A setting of the sound modem that is being edited.
-    Snd { key: str, text: str }
-    SoundMode { word: str }
-    Tone { which: u64 }
-    UsePort { path: str }
+    Snd { slot: u64, key: str, text: str }
+    SoundMode { slot: u64, word: str }
+    Tone { slot: u64, which: u64 }
+    UsePort { slot: u64, path: str }
+    Monitor { slot: u64, on: bool, volume: u64, card: str }
     ToggleLabels
     ToggleTrails
     ToggleStreets
@@ -58,9 +61,9 @@ pub enum Msg {
     Save
     Theme { name: str }
     Large { on: bool }
-    ToggleSignal
+    ToggleSignal { slot: u64 }
     ClearPath { slot: u64 }
-    ToggleSpots
+    ToggleSpots { slot: u64 }
     Fold { slot: u64 }
     Scan { rts: bool }
     UseRadio { at: u64 }
@@ -83,8 +86,9 @@ pub enum Msg {
 }
 
 /// What an interface is doing.
+/// `open`, `signal` and `spots`: what its card shows, the settings among it.
 /// `tx` and `rx`: until when the lamps are lit. `sent`: the last position on short wave; `owed`: where we stopped is still to be told there.
-pub struct State { wanted: bool, up: bool, ready: bool, text: str, packets: u64, tx: u64, rx: u64, scope: Option<aprs_core.Scope>, dial: u64, dialled: str, sent: u64, owed: bool }
+pub struct State { wanted: bool, up: bool, ready: bool, text: str, packets: u64, tx: u64, rx: u64, scope: Option<aprs_core.Scope>, dial: u64, dialled: str, sent: u64, owed: bool, open: bool, signal: bool, spots: bool }
 
 pub struct App {
     set: Settings
@@ -95,8 +99,6 @@ pub struct App {
     /// By slot number.
     states: Vec<State>
     gate: aprs_core.Gate
-    /// Slot of the interface whose settings are open; SLOTS for none.
-    editing: u64
     ports: Vec<str>
     looked: bool
     /// Sound cards to record from and to play to: name and description.
@@ -174,10 +176,6 @@ pub struct App {
     light: bool
     daylight: bool
     dress: bool
-    /// Show the picture of the signal in the cards of sound modems.
-    signal: bool
-    /// Show the list of frequencies there, too.
-    spots: bool
     /// Heading at the last real movement.
     heading: f64
     headed: bool
@@ -199,17 +197,17 @@ const SECOND: u64 = 1000000000
 
 pub fn App.new(move set: Settings, move map: MapData, move icons: Icons) -> App {
     let states: Vec<State> = []
-    for _ in 0..SLOTS { states.push(State { wanted: false, up: false, ready: false, text: "stopped", packets: 0, tx: 0, rx: 0, scope: .None, dial: 0, dialled: "", sent: 0, owed: false }) }
+    for _ in 0..SLOTS { states.push(State { wanted: false, up: false, ready: false, text: "stopped", packets: 0, tx: 0, rx: 0, scope: .None, dial: 0, dialled: "", sent: 0, owed: false, open: false, signal: true, spots: false }) }
     let a = App {
         set: move set, db: aprs_core.Db.new(), map: move map, icons: move icons, tab: .Stations,
-        states: states, gate: aprs_core.Gate.new(), editing: SLOTS, ports: [], looked: false, ears: [], mouths: [],
+        states: states, gate: aprs_core.Gate.new(), ports: [], looked: false, ears: [], mouths: [],
         fix: aprs_core.Fix { ok: false, lat: 0.0, lon: 0.0, has_alt: false, alt_m: 0.0, sats: 0, has_speed: false, kmh: 0.0, course: 0.0, hdop: 0.0 }, motion: aprs_core.Motion.new(), reports: 0, air_at: 0, fix_at: 0, weather: "", weather_at: 0,
         note: "", now: 0, clock: "", cx: 0.0, cy: 0.0, z: 5.0, vw: 1280.0 - SIDE, vh: 800.0 - HEAD, seen: std.sync.Atomic.new(0u64), streets: Streets.new(), ask: false,
         sheets: [ui.ImageId.none(), ui.ImageId.none()], front: 0, sheet_w: 0.0, sheet_h: 0.0, wheel_at: 0, segs: [], marks: [],
         held: false, moved: false, px: 0.0, py: 0.0, hover: "", picked: "", follow: false, labels: true,
         trails: true, mine: true, search: "", to: "", text: "", next_id: 1, order: [], shown: 0,
         rest_at: 0, begun: 0, digi: aprs_core.Digi.new(), obj: NONE, alerts: [], near: [], alerts_at: 0, alerts_text: "off", told: [], alert: "",
-        recs: [], kept: "off", folder: "", apply: true, light: false, daylight: false, dress: true, signal: true, spots: false, heading: 0.0, headed: false, scanning: "", scanned: [], silent: false, radios: [],
+        recs: [], kept: "off", folder: "", apply: true, light: false, daylight: false, dress: true, heading: 0.0, headed: false, scanning: "", scanned: [], silent: false, radios: [],
     }
     a.go_home()
     a
@@ -556,16 +554,55 @@ fn App.whereabouts(a: App, stopped: bool) -> str {
 fn App.start(mut a: App, i: u64, links: Vec<std.sync.Channel<Cmd>>) {
     if a.call().len() < 3 { a.tab = .Setup; a.note = "Enter your callsign first"; return }
     let f = a.set.ifaces[i]
-    if f.host.trim().is_empty() { a.tab = .Ports; a.editing = f.slot; a.note = "Fill in where it is connected"; return }
+    if f.host.trim().is_empty() { a.tab = .Ports; a.states[f.slot].open = true; a.set.ifaces[i].folded = false; a.note = "Interface ${i + 1}: fill in where it is connected"; return }
     let chan = std.num.parse_u64(f.chan.trim()) ?? 0
     a.note = ""
     a.states[f.slot].wanted = true
     a.states[f.slot].scope = .None
     a.begun = a.now
+    // Nobody listens on a card that now leads to a transmitter.
+    if f.proto == .Sound && f.send {
+        for g in a.set.ifaces { if g.snd.monitor && g.slot != f.slot && !a.set.howl(g).is_empty() { let _ = links[g.slot].send(Cmd.Listen { on: false, volume: 0, card: "" }) } }
+    }
+    let snd = f.snd.clone()
+    if snd.monitor && !a.set.howl(f).is_empty() { snd.monitor = false }
     let _ = links[f.slot].send(Cmd.Start { job: Job {
         proto: f.proto, serial: f.serial(), host: f.host.trim(), port: f.port.trim(), chan: (chan % 16).to_u8(), make: f.chan.trim(),
-        extra: f.extra.trim(), send: f.send, call: a.call(), snd: f.snd.clone(),
+        extra: f.extra.trim(), send: f.send, call: a.call(), snd: snd,
     } })
+}
+
+/// The card of a slot as a new interface finds it.
+fn App.fresh(mut a: App, slot: u64) {
+    a.states[slot].open = false
+    a.states[slot].signal = true
+    a.states[slot].spots = false
+    a.states[slot].dial = 0
+    a.states[slot].dialled = ""
+}
+
+/// Listening to the radio: on, off, louder or elsewhere, at once if the modem runs.
+fn App.listen(mut a: App, slot: u64, on: bool, volume: u64, card: str, links: Vec<std.sync.Channel<Cmd>>) {
+    let .Some(i) = a.iface(slot) else { return }
+    a.set.ifaces[i].snd.volume = "${volume}"
+    a.set.ifaces[i].snd.speaker = card.clone()
+    let why = if on { a.set.howl(a.set.ifaces[i]) } else { "" }
+    let play = on && why.is_empty()
+    a.set.ifaces[i].snd.monitor = play
+    a.note = if !why.is_empty() { why } else if play && !a.states[slot].wanted { "The monitor plays once interface ${i + 1} is started" } else { "" }
+    let _ = links[slot].send(Cmd.Listen { on: play, volume: volume, card: card.trim().clone() })
+}
+
+/// Writes into a field of one interface.
+fn App.put_iface(mut a: App, slot: u64, field: Field, t: str) {
+    let .Some(i) = a.iface(slot) else { return }
+    match field {
+        .Host => a.set.ifaces[i].host = t.clone()
+        .Port => a.set.ifaces[i].port = t.clone()
+        .Chan => a.set.ifaces[i].chan = t.clone()
+        .Extra => a.set.ifaces[i].extra = t.clone()
+        _ => {}
+    }
 }
 
 fn App.halt(mut a: App, slot: u64, links: Vec<std.sync.Channel<Cmd>>) {
@@ -653,15 +690,7 @@ fn App.edit(mut a: App, field: Field, text: str) {
                 _ => a.set.objects[i].every = t
             }
         }
-        _ => {
-            let .Some(i) = a.iface(a.editing) else { return }
-            match field {
-                .Host => a.set.ifaces[i].host = t
-                .Port => a.set.ifaces[i].port = t
-                .Chan => a.set.ifaces[i].chan = t
-                _ => a.set.ifaces[i].extra = t
-            }
-        }
+        _ => {}
     }
 }
 
@@ -811,7 +840,7 @@ fn App.use_radio(mut a: App, at: u64, links: Vec<std.sync.Channel<Cmd>>) {
     f.fit(r)
     a.set.ifaces[which] = f
     a.set.ifaces[which].folded = false
-    a.spots = true
+    a.states[slot].spots = true
     // Others that were found stay on offer.
     let _ = try a.radios.remove(at)
     if a.radios.is_empty() { a.scanned = []; a.silent = false }
@@ -878,16 +907,17 @@ fn App.update(mut a: App, move msg: Msg, links: Vec<std.sync.Channel<Cmd>>, even
                 a.states[slot].text = "stopped"
                 a.states[slot].packets = 0
                 a.states[slot].scope = .None
-                a.editing = slot
+                a.fresh(slot)
+                a.states[slot].open = true
             }
         }
-        .Open { slot } => a.editing = if a.editing == slot { SLOTS } else { slot }
+        .Open { slot } => a.states[slot].open = !a.states[slot].open
         .Remove { slot } => {
             if a.iface(slot) is .Some(i) {
                 a.halt(slot, links)
                 let _ = try a.set.ifaces.remove(i)
-                a.editing = SLOTS
-                a.note = "Removed. Press Save to keep it so"
+                a.fresh(slot)
+                a.note = "Interface ${i + 1} removed. Press Save to keep it so"
             }
         }
         .Run { slot } => { if a.iface(slot) is .Some(i) { a.start(i, links) } }
@@ -902,17 +932,18 @@ fn App.update(mut a: App, move msg: Msg, links: Vec<std.sync.Channel<Cmd>>, even
         .ToggleGateNet => a.set.gate_net = !a.set.gate_net
         .ToggleGateAir => a.set.gate_air = !a.set.gate_air
         .FindPorts => { a.ports = serial_ports(); a.looked = true }
-        .UsePort { path } => { if a.iface(a.editing) is .Some(i) { if a.set.ifaces[i].proto == .Sound { a.set.ifaces[i].snd.ptt_port = path } else { a.set.ifaces[i].host = path } } }
+        .UsePort { slot, path } => { if a.iface(slot) is .Some(i) { if a.set.ifaces[i].proto == .Sound { a.set.ifaces[i].snd.ptt_port = path } else { a.set.ifaces[i].host = path } } }
         .FindCards => { a.ears = sound_cards(false); a.mouths = sound_cards(true); if a.ears.is_empty() && a.mouths.is_empty() { a.note = "No sound card found" } }
-        .Snd { key, text } => { if a.iface(a.editing) is .Some(i) { if key == "input" { a.set.ifaces[i].host = text } else { a.set.ifaces[i].snd.put(key, text) } } }
-        .SoundMode { word } => { if a.iface(a.editing) is .Some(i) { a.set.ifaces[i].choose(word) } }
-        .Tone { which } => {
-            if a.iface(a.editing) is .Some(i) {
-                if a.can_send(i) { let _ = links[a.editing].send(Cmd.Tone { which: which }) } else { a.note = "Start this interface with sending on first" }
+        .Snd { slot, key, text } => { if a.iface(slot) is .Some(i) { if key == "input" { a.set.ifaces[i].host = text } else { a.set.ifaces[i].snd.put(key, text) }; if key == "speaker" && a.set.ifaces[i].snd.monitor { let (n, to) = (a.set.ifaces[i].snd.loudness(), a.set.ifaces[i].snd.speaker.clone()); a.listen(slot, true, n, to, links) } } }
+        .SoundMode { slot, word } => { if a.iface(slot) is .Some(i) { a.set.ifaces[i].choose(word) } }
+        .Tone { slot, which } => {
+            if a.iface(slot) is .Some(i) {
+                if a.can_send(i) { let _ = links[slot].send(Cmd.Tone { which: which }) } else { a.note = "Start this interface with sending on first" }
             }
         }
         .Show { tab } => a.tab = tab
         .Edit { field, text } => a.edit(field, text)
+        .Set { slot, field, text } => a.put_iface(slot, field, text)
         .ToggleLabels => a.labels = !a.labels
         .ToggleTrails => a.trails = !a.trails
         .ToggleTrack => { a.set.track = !a.set.track }
@@ -930,14 +961,15 @@ fn App.update(mut a: App, move msg: Msg, links: Vec<std.sync.Channel<Cmd>>, even
         .Fold { slot } => {
             if a.iface(slot) is .Some(i) {
                 a.set.ifaces[i].folded = !a.set.ifaces[i].folded
-                if a.editing == slot { a.editing = SLOTS }
+                a.states[slot].open = false
                 a.keep_display()
             }
         }
         .UseRadio { at } => a.use_radio(at, links)
         // The scan itself is started in `step`, which has the channel.
         .Scan { .. } => {}
-        .ToggleSpots => a.spots = !a.spots
+        .ToggleSpots { slot } => a.states[slot].spots = !a.states[slot].spots
+        .Monitor { slot, on, volume, card } => a.listen(slot, on, volume, card, links)
         .OwnSpot { slot, text } => { if a.iface(slot) is .Some(i) { a.set.ifaces[i].snd.freq = text } }
         .Tune { slot, hz } => {
             if a.iface(slot) is .Some(i) {
@@ -947,7 +979,7 @@ fn App.update(mut a: App, move msg: Msg, links: Vec<std.sync.Channel<Cmd>>, even
             }
         }
         .ClearPath { slot } => { if a.iface(slot) is .Some(i) { a.set.ifaces[i].extra = ""; a.note = "Press Save to keep it" } }
-        .ToggleSignal => a.signal = !a.signal
+        .ToggleSignal { slot } => a.states[slot].signal = !a.states[slot].signal
         .Theme { name } => { a.set.theme = name; a.dress = true; a.keep_display() }
         .Large { on } => { if a.set.large != on { a.set.large = on; a.dress = true; a.keep_display() } }
         .ToggleRest => { a.set.rest = !a.set.rest; a.rest_at = 0 }

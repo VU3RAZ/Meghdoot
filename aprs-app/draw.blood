@@ -95,6 +95,16 @@ fn page(k: Skin, mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: 
     }
 }
 
+fn iface_field(k: Skin, mut v: ui.View<Msg>, slot: u64, key: str, label: str, value: str, field: Field) {
+    let st = v.style(ui.Style {
+        bg: .Some(k.field()), border: .Some(k.edge()), border_w: 1.0, radius: 6.0, color: .Some(if value.is_empty() { k.faint() } else { k.ink() }),
+        pad: ui.Insets.xy(8.0, 4.0), font: font(0.95),
+    })
+    v.col(key, ui.Box { gap: 2.0 }) { mut v =>
+        say_text(k, mut v, "l", label, k.muted(), 0.85)
+        v.field("f", "not filled in", value, ui.FieldSpec { h: .Fixed { pt: 30.0 }, style: st }) { move t => Msg.Set { slot: slot, field: field, text: t } }
+    }
+}
 fn input(k: Skin, mut v: ui.View<Msg>, key: str, label: str, value: str, field: Field) {
     let st = v.style(ui.Style {
         bg: .Some(k.field()), border: .Some(k.edge()), border_w: 1.0, radius: 6.0, color: .Some(if value.is_empty() { k.faint() } else { k.ink() }),
@@ -368,6 +378,19 @@ test "points of the compass" {
     assert compass_point(0.0) == "N" && compass_point(22.0) == "N" && compass_point(23.0) == "NE" && compass_point(84.4) == "E" && compass_point(225.0) == "SW" && compass_point(359.9) == "N"
 }
 
+/// Listening to the radio on the computer's speaker, with its volume.
+fn monitor(a: App, f: Iface, mut v: ui.View<Msg>) {
+    let k = a.skin()
+    let (on, now, card) = (f.snd.monitor, f.snd.loudness(), f.snd.speaker.clone())
+    v.row("mon", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        button(k, mut v, "on", "Monitor", on, .Monitor { slot: f.slot, on: !on, volume: now, card: card.clone() })
+        press(k, mut v, "less", "−", .Monitor { slot: f.slot, on: on, volume: if now < 10 { 0 } else { now - 10 }, card: card.clone() })
+        small(k, mut v, "vol", "Volume ${now} %", if on { k.ink() } else { k.muted() })
+        press(k, mut v, "more", "+", .Monitor { slot: f.slot, on: on, volume: std.num.min(now + 10, 200), card: card.clone() })
+    }
+    if on && f.host.trim() == "default" { wrapped(k, mut v, "mic", "The input is the computer's own, often its microphone. Listening to that on a loudspeaker can howl.", k.accent()) }
+}
+
 /// Everything on the card of an interface below its name.
 fn card_body(a: App, f: Iface, mut v: ui.View<Msg>) {
     let k = a.skin()
@@ -378,7 +401,7 @@ fn card_body(a: App, f: Iface, mut v: ui.View<Msg>) {
     if f.proto == .Gps && s.up { compass(a, mut v) }
     v.row("acts", ui.Box { gap: 6.0 }) { mut v =>
         if s.wanted { press(k, mut v, "halt", "Stop", .Halt { slot: f.slot }) } else { main_key(k, mut v, "run", "Start", .Run { slot: f.slot }) }
-        button(k, mut v, "edit", if a.editing == f.slot { "Close" } else { "Settings" }, a.editing == f.slot, .Open { slot: f.slot })
+        button(k, mut v, "edit", if s.open { "Close" } else { "Settings" }, s.open, .Open { slot: f.slot })
         if f.proto == .Internet || f.proto.radio() {
             button(k, mut v, "tx", if f.send { "Sending: on" } else { "Sending: off" }, f.send, .ToggleSend { slot: f.slot })
         }
@@ -389,13 +412,19 @@ fn card_body(a: App, f: Iface, mut v: ui.View<Msg>) {
     }
     if f.proto == .Sound {
         v.row("show", ui.Box { gap: 6.0 }) { mut v =>
-            button(k, mut v, "sig", "Signal", a.signal, .ToggleSignal)
-            button(k, mut v, "frq", "Frequencies", a.spots, .ToggleSpots)
+            button(k, mut v, "sig", "Signal", s.signal, .ToggleSignal { slot: f.slot })
+            button(k, mut v, "frq", "Frequencies", s.spots, .ToggleSpots { slot: f.slot })
         }
     }
-    if f.proto == .Sound && a.signal && s.up { signal(a, f, mut v) }
-    if f.proto == .Sound && a.spots { spots(a, f, mut v) }
-    if a.editing == f.slot { port_settings(a, f, mut v) }
+    if f.proto == .Sound { monitor(a, f, mut v) }
+    let clash = a.set.clash(f)
+    if !clash.is_empty() { wrapped(k, mut v, "clash", clash, k.red()) }
+    if f.proto == .Sound && s.signal && s.up { signal(a, f, mut v) }
+    if f.proto == .Sound && s.spots { spots(a, f, mut v) }
+    if s.open {
+        say_text(k, mut v, "whose", "Settings of interface ${a.set.number(f.slot)}", k.ink(), 1.0)
+        port_settings(a, f, mut v)
+    }
 }
 
 /// The scan for radios and what it found.
@@ -435,7 +464,7 @@ fn ports(a: App, mut v: ui.View<Msg>) {
             v.col_ix(f.slot, ui.Box { gap: 6.0, pad: ui.Insets.all(10.0), style: card }) { mut v =>
                 v.row("top", ui.Box { gap: 6.0, align: .Center }) { mut v =>
                     lamp(k, mut v, "up", 10.0, s.wanted, if s.up { k.green() } else { k.amber() })
-                    v.text("name", f.proto.title(), v.style(ui.Style { color: .Some(k.ink()), font: ui.Font { scale: 1.0, face: ui.FACE_SEMIBOLD } }))
+                    v.text("name", "${a.set.number(f.slot)}  ${f.proto.title()}", v.style(ui.Style { color: .Some(k.ink()), font: ui.Font { scale: 1.0, face: ui.FACE_SEMIBOLD } }))
                     v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
                     if s.packets > 0 { say_text(k, mut v, "n", "${s.packets} packets", k.faint(), 0.8) }
                     if f.proto == .Internet || f.proto.radio() { sign(k, mut v, "tx", "TX", a.now < s.tx, k.tx()) }
@@ -482,29 +511,29 @@ fn ports(a: App, mut v: ui.View<Msg>) {
     }
 }
 
-fn snd_field(k: Skin, mut v: ui.View<Msg>, key: str, label: str, value: str) {
+fn snd_field(k: Skin, mut v: ui.View<Msg>, slot: u64, key: str, label: str, value: str) {
     let st = v.style(ui.Style {
         bg: .Some(k.field()), border: .Some(k.edge()), border_w: 1.0, radius: 6.0, color: .Some(if value.is_empty() { k.faint() } else { k.ink() }),
         pad: ui.Insets.xy(8.0, 4.0), font: font(0.95),
     })
     v.col(key, ui.Box { gap: 2.0 }) { mut v =>
         say_text(k, mut v, "l", label, k.muted(), 0.85)
-        v.field("f", "not filled in", value, ui.FieldSpec { h: .Fixed { pt: 30.0 }, style: st }) { move t => Msg.Snd { key: key.clone(), text: t } }
+        v.field("f", "not filled in", value, ui.FieldSpec { h: .Fixed { pt: 30.0 }, style: st }) { move t => Msg.Snd { slot: slot, key: key.clone(), text: t } }
     }
 }
 
 /// One of several words.
-fn snd_pick(k: Skin, mut v: ui.View<Msg>, key: str, now: str, list: Vec<(str, str)>) {
+fn snd_pick(k: Skin, mut v: ui.View<Msg>, slot: u64, key: str, now: str, list: Vec<(str, str)>) {
     v.row("pick_${key}_${list[0].0}", ui.Box { gap: 6.0 }) { mut v =>
-        for w in list { button(k, mut v, w.0, w.1, now == w.0, .Snd { key: key.clone(), text: w.0.clone() }) }
+        for w in list { button(k, mut v, w.0, w.1, now == w.0, .Snd { slot: slot, key: key.clone(), text: w.0.clone() }) }
     }
 }
 
-fn cards(k: Skin, mut v: ui.View<Msg>, key: str, now: str, list: Vec<(str, str)>) {
+fn cards(k: Skin, mut v: ui.View<Msg>, slot: u64, key: str, now: str, list: Vec<(str, str)>) {
     for i in 0..list.len() {
         let (name, about) = (list[i].0.clone(), list[i].1.clone())
-        v.col_ix(i + (if key == "input" { 100 } else { 200 }), ui.Box { pad: ui.Insets.xy(4.0, 2.0) }) { mut v =>
-            v.on_click(.Snd { key: key.clone(), text: name.clone() })
+        v.col_ix(i + (if key == "input" { 100 } else if key == "output" { 200 } else { 300 }), ui.Box { pad: ui.Insets.xy(4.0, 2.0) }) { mut v =>
+            v.on_click(.Snd { slot: slot, key: key.clone(), text: name.clone() })
             wrapped(k, mut v, "c", if about.is_empty() { name.clone() } else { "${about} (${name})" }, if now == name { k.teal() } else { k.accent() })
         }
     }
@@ -515,61 +544,63 @@ fn sound_settings(a: App, f: Iface, mut v: ui.View<Msg>) {
     let s = f.snd
     let kind = s.spec().kind
     say_text(k, mut v, "h1", "Modulation", k.accent(), 0.95)
-    for m in aprs_core.modem_modes() { button(k, mut v, "m${m.word}", m.title, s.mode == m.word, .SoundMode { word: m.word.clone() }) }
+    for m in aprs_core.modem_modes() { button(k, mut v, "m${m.word}", m.title, s.mode == m.word, .SoundMode { slot: f.slot, word: m.word.clone() }) }
     if kind == .Fsk { small(k, mut v, "fsk", "Needs a radio with a 9600 data port and a flat", k.faint()); small(k, mut v, "fsk2", "sound card; a microphone socket will not do.", k.faint()) }
     let fault = s.spec().fault()
     if !fault.is_empty() { wrapped(k, mut v, "fault", "Cannot be used: ${fault}", k.red()) }
-    snd_field(k, mut v, "bps", "Speed, bits per second", s.bps)
+    snd_field(k, mut v, f.slot, "bps", "Speed, bits per second", s.bps)
     if kind == .Afsk {
-        snd_field(k, mut v, "mark", "Mark tone, Hz", s.mark)
-        snd_field(k, mut v, "space", "Space tone, Hz", s.space)
-        snd_field(k, mut v, "decoders", "Decoders side by side, 1 to 15", s.decoders)
-        snd_field(k, mut v, "step", "Distance between them, Hz", s.step)
-    } else if kind != .Fsk { snd_field(k, mut v, "mark", "Carrier, Hz", s.mark) }
+        snd_field(k, mut v, f.slot, "mark", "Mark tone, Hz", s.mark)
+        snd_field(k, mut v, f.slot, "space", "Space tone, Hz", s.space)
+        snd_field(k, mut v, f.slot, "decoders", "Decoders side by side, 1 to 15", s.decoders)
+        snd_field(k, mut v, f.slot, "step", "Distance between them, Hz", s.step)
+    } else if kind != .Fsk { snd_field(k, mut v, f.slot, "mark", "Carrier, Hz", s.mark) }
     say_text(k, mut v, "h2", "Sound", k.accent(), 0.95)
     press(k, mut v, "find", "Show sound cards", .FindCards)
-    snd_field(k, mut v, "input", "Input: from the radio", f.host)
-    cards(k, mut v, "input", f.host, a.ears)
-    snd_pick(k, mut v, "ear", s.ear, [("mono", "Mono"), ("left", "Left"), ("right", "Right")])
-    snd_field(k, mut v, "output", "Output: to the radio", s.output)
-    cards(k, mut v, "output", s.output, a.mouths)
-    snd_pick(k, mut v, "mouth", s.mouth, [("both", "Both sides"), ("left", "Left"), ("right", "Right")])
-    snd_field(k, mut v, "rate", "Samples per second", s.rate)
-    snd_field(k, mut v, "level", "Output level, percent", s.level)
-    if kind == .Afsk { snd_field(k, mut v, "tilt", "Space louder than mark, dB", s.tilt) }
+    snd_field(k, mut v, f.slot, "input", "Input: from the radio", f.host)
+    cards(k, mut v, f.slot, "input", f.host, a.ears)
+    snd_pick(k, mut v, f.slot, "ear", s.ear, [("mono", "Mono"), ("left", "Left"), ("right", "Right")])
+    snd_field(k, mut v, f.slot, "output", "Output: to the radio", s.output)
+    cards(k, mut v, f.slot, "output", s.output, a.mouths)
+    snd_pick(k, mut v, f.slot, "mouth", s.mouth, [("both", "Both sides"), ("left", "Left"), ("right", "Right")])
+    snd_field(k, mut v, f.slot, "speaker", "Monitor: where you listen", s.speaker)
+    cards(k, mut v, f.slot, "speaker", s.speaker, a.mouths)
+    snd_field(k, mut v, f.slot, "rate", "Samples per second", s.rate)
+    snd_field(k, mut v, f.slot, "level", "Output level, percent", s.level)
+    if kind == .Afsk { snd_field(k, mut v, f.slot, "tilt", "Space louder than mark, dB", s.tilt) }
     say_text(k, mut v, "h3", "Push-to-talk", k.accent(), 0.95)
-    snd_pick(k, mut v, "ptt", s.ptt, [("vox", "VOX"), ("rts", "RTS"), ("dtr", "DTR"), ("civ", "CI-V")])
-    snd_pick(k, mut v, "ptt", s.ptt, if std.os.windows() { [("rigctl", "Hamlib rigctld")] } else { [("rigctl", "Hamlib rigctld"), ("cm108", "CM108")] })
-    snd_pick(k, mut v, "ptt", s.ptt, [("yaesu", "Yaesu"), ("kenwood", "Kenwood"), ("ft817", "FT-817")])
+    snd_pick(k, mut v, f.slot, "ptt", s.ptt, [("vox", "VOX"), ("rts", "RTS"), ("dtr", "DTR"), ("civ", "CI-V")])
+    snd_pick(k, mut v, f.slot, "ptt", s.ptt, if std.os.windows() { [("rigctl", "Hamlib rigctld")] } else { [("rigctl", "Hamlib rigctld"), ("cm108", "CM108")] })
+    snd_pick(k, mut v, f.slot, "ptt", s.ptt, [("yaesu", "Yaesu"), ("kenwood", "Kenwood"), ("ft817", "FT-817")])
     if s.ptt == "vox" { small(k, mut v, "vox", "The radio keys itself when it hears sound.", k.faint()) }
     if s.ptt != "vox" {
-        snd_field(k, mut v, "ptt_port", if s.ptt == "rigctl" { "Address, such as localhost:4532" } else if s.ptt == "cm108" { "Device, such as /dev/hidraw0" } else { "Serial port" }, s.ptt_port)
-        if s.ptt != "rigctl" && s.ptt != "cm108" { port_list(a, mut v) }
+        snd_field(k, mut v, f.slot, "ptt_port", if s.ptt == "rigctl" { "Address, such as localhost:4532" } else if s.ptt == "cm108" { "Device, such as /dev/hidraw0" } else { "Serial port" }, s.ptt_port)
+        if s.ptt != "rigctl" && s.ptt != "cm108" { port_list(a, mut v, f.slot) }
     }
     if s.ptt != "rigctl" && s.ptt != "cm108" && s.tunes() {
-        snd_field(k, mut v, "ptt_speed", "Speed in baud", s.ptt_speed)
-        button(k, mut v, "flip", if s.flip { "RTS line on: yes" } else { "RTS line on: no" }, s.flip, .Snd { key: "flip", text: if s.flip { "no" } else { "yes" } })
+        snd_field(k, mut v, f.slot, "ptt_speed", "Speed in baud", s.ptt_speed)
+        button(k, mut v, "flip", if s.flip { "RTS line on: yes" } else { "RTS line on: no" }, s.flip, .Snd { slot: f.slot, key: "flip", text: if s.flip { "no" } else { "yes" } })
     }
-    if s.ptt == "kenwood" { snd_field(k, mut v, "ptt_arg", "TX, or TX1 to send from the data socket", s.ptt_arg) }
+    if s.ptt == "kenwood" { snd_field(k, mut v, f.slot, "ptt_arg", "TX, or TX1 to send from the data socket", s.ptt_arg) }
     if s.ptt == "civ" {
-        snd_field(k, mut v, "ptt_arg", "CI-V address in hex, 94 for an IC-7300", s.ptt_arg)
+        snd_field(k, mut v, f.slot, "ptt_arg", "CI-V address in hex, 94 for an IC-7300", s.ptt_arg)
     }
-    if s.ptt == "cm108" { snd_field(k, mut v, "ptt_arg", "Pin (GPIO), usually 3", s.ptt_arg) }
-    if s.ptt == "rts" || s.ptt == "dtr" { button(k, mut v, "flip", if s.flip { "Line on while receiving: yes" } else { "Line on while receiving: no" }, s.flip, .Snd { key: "flip", text: if s.flip { "no" } else { "yes" } }) }
+    if s.ptt == "cm108" { snd_field(k, mut v, f.slot, "ptt_arg", "Pin (GPIO), usually 3", s.ptt_arg) }
+    if s.ptt == "rts" || s.ptt == "dtr" { button(k, mut v, "flip", if s.flip { "Line on while receiving: yes" } else { "Line on while receiving: no" }, s.flip, .Snd { slot: f.slot, key: "flip", text: if s.flip { "no" } else { "yes" } }) }
     say_text(k, mut v, "h4", "Timing", k.accent(), 0.95)
-    snd_field(k, mut v, "lead", "Flags before a packet (TXDELAY), ms", s.lead)
-    snd_field(k, mut v, "tail", "Flags after it (TXTAIL), ms", s.tail)
-    snd_field(k, mut v, "slot", "Try every (SLOTTIME), ms", s.slot)
-    snd_field(k, mut v, "persist", "Chance out of 255 (PERSIST)", s.persist)
-    button(k, mut v, "duplex", if s.duplex { "Full duplex: yes" } else { "Full duplex: no" }, s.duplex, .Snd { key: "duplex", text: if s.duplex { "no" } else { "yes" } })
+    snd_field(k, mut v, f.slot, "lead", "Flags before a packet (TXDELAY), ms", s.lead)
+    snd_field(k, mut v, f.slot, "tail", "Flags after it (TXTAIL), ms", s.tail)
+    snd_field(k, mut v, f.slot, "slot", "Try every (SLOTTIME), ms", s.slot)
+    snd_field(k, mut v, f.slot, "persist", "Chance out of 255 (PERSIST)", s.persist)
+    button(k, mut v, "duplex", if s.duplex { "Full duplex: yes" } else { "Full duplex: no" }, s.duplex, .Snd { slot: f.slot, key: "duplex", text: if s.duplex { "no" } else { "yes" } })
     say_text(k, mut v, "h5", "Level test, transmits for 5 seconds", k.accent(), 0.95)
     v.row("tone", ui.Box { gap: 6.0 }) { mut v =>
         if kind == .Afsk {
-            press(k, mut v, "t0", "Mark", .Tone { which: 0 })
-            press(k, mut v, "t1", "Space", .Tone { which: 1 })
+            press(k, mut v, "t0", "Mark", .Tone { slot: f.slot, which: 0 })
+            press(k, mut v, "t1", "Space", .Tone { slot: f.slot, which: 1 })
         }
-        press(k, mut v, "t2", if kind == .Afsk { "Both" } else { "Flags" }, .Tone { which: 2 })
-        press(k, mut v, "t3", "End", .Tone { which: 9 })
+        press(k, mut v, "t2", if kind == .Afsk { "Both" } else { "Flags" }, .Tone { slot: f.slot, which: 2 })
+        press(k, mut v, "t3", "End", .Tone { slot: f.slot, which: 9 })
     }
     v.row("keep", ui.Box { gap: 6.0, align: .Center }) { mut v =>
         main_key(k, mut v, "save", "Save", .Save)
@@ -577,7 +608,7 @@ fn sound_settings(a: App, f: Iface, mut v: ui.View<Msg>) {
     }
 }
 
-fn port_list(a: App, mut v: ui.View<Msg>) {
+fn port_list(a: App, mut v: ui.View<Msg>, slot: u64) {
     let k = a.skin()
     press(k, mut v, "findp", "Show serial ports", .FindPorts)
     if !a.looked { return }
@@ -585,7 +616,7 @@ fn port_list(a: App, mut v: ui.View<Msg>) {
     for i in 0..a.ports.len() {
         let p = a.ports[i]
         v.col_ix(i, ui.Box { pad: ui.Insets.xy(4.0, 2.0) }) { mut v =>
-            v.on_click(.UsePort { path: p.clone() })
+            v.on_click(.UsePort { slot: slot, path: p.clone() })
             small(k, mut v, "p", p.replace("/dev/serial/by-id/", "").replace("usb-", "").replace("_", " "), k.accent())
         }
     }
@@ -712,7 +743,7 @@ fn signal(a: App, f: Iface, mut v: ui.View<Msg>) {
 fn port_settings(a: App, f: Iface, mut v: ui.View<Msg>) {
     let k = a.skin()
     if f.proto == .Weather { press(k, mut v, "make", "${make_title(f.chan)}  ▸", .NextMake { slot: f.slot }) }
-    if f.proto == .Sound { sound_settings(a, f, mut v) } else { labelled(k, mut v, "host", if f.proto == .Kernel { "Name of the network interface" } else if f.local() { "File" } else if f.chan == "ecowitt" { "Address of the gateway" }
+    if f.proto == .Sound { sound_settings(a, f, mut v) } else { iface_field(k, mut v, f.slot, "host", if f.proto == .Kernel { "Name of the network interface" } else if f.local() { "File" } else if f.chan == "ecowitt" { "Address of the gateway" }
         else { "Host name, or serial port such as ${if std.os.windows() { "COM3" } else { "/dev/ttyUSB0" }}" }, f.host, .Host) }
     if f.proto != .Internet && !f.local() {
         press(k, mut v, "find", "Show serial ports", .FindPorts)
@@ -721,14 +752,14 @@ fn port_settings(a: App, f: Iface, mut v: ui.View<Msg>) {
             for i in 0..a.ports.len() {
                 let p = a.ports[i]
                 v.col_ix(i, ui.Box { pad: ui.Insets.xy(4.0, 2.0) }) { mut v =>
-                    v.on_click(.UsePort { path: p.clone() })
+                    v.on_click(.UsePort { slot: f.slot, path: p.clone() })
                     small(k, mut v, "p", p.replace("/dev/serial/by-id/", "").replace("usb-", "").replace("_", " "), k.accent())
                 }
             }
             small(k, mut v, "care", "Opening a port can key a radio whose PTT is on RTS or DTR. Do not choose a radio's control port.", k.red())
         }
     }
-    if !f.local() { labelled(k, mut v, "port", if f.serial() { "Speed in baud" } else { "Port" }, f.port, .Port) }
+    if !f.local() { iface_field(k, mut v, f.slot, "port", if f.serial() { "Speed in baud" } else { "Port" }, f.port, .Port) }
     if f.proto == .Text {
         small(k, mut v, "gpsl", "GPS on the same serial port", k.muted())
         v.row("gps", ui.Box { gap: 6.0 }) { mut v =>
@@ -737,9 +768,9 @@ fn port_settings(a: App, f: Iface, mut v: ui.View<Msg>) {
             button(k, mut v, "g2", "HSP cable", f.chan == "hsp", .GpsBy { slot: f.slot, how: "hsp" })
         }
     }
-    if f.proto == .Internet { labelled(k, mut v, "filter", "Filter: r/latitude/longitude/km", f.extra, .Extra) }
-    if f.proto.radio() { labelled(k, mut v, "path", if f.hf() { "Digipeater path: none on short wave" } else { "Digipeater path" }, f.extra, .Extra) }
-    if f.proto == .Kiss || f.proto == .Agwpe { labelled(k, mut v, "chan", "Radio channel, 0 for the first", f.chan, .Chan) }
+    if f.proto == .Internet { iface_field(k, mut v, f.slot, "filter", "Filter: r/latitude/longitude/km", f.extra, .Extra) }
+    if f.proto.radio() { iface_field(k, mut v, f.slot, "path", if f.hf() { "Digipeater path: none on short wave" } else { "Digipeater path" }, f.extra, .Extra) }
+    if f.proto == .Kiss || f.proto == .Agwpe { iface_field(k, mut v, f.slot, "chan", "Radio channel, 0 for the first", f.chan, .Chan) }
     button(k, mut v, "on", if f.on { "Starts with Connect: yes" } else { "Starts with Connect: no" }, f.on, .ToggleOn { slot: f.slot })
     press(k, mut v, "del", "Remove this interface", .Remove { slot: f.slot })
 }

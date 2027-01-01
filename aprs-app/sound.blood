@@ -100,6 +100,56 @@ fn from_card(part: [i16], chans: u64, ear: str) -> Vec<f32> {
     out
 }
 
+/// A second sound card, on which one can listen to the radio.
+struct Speaker { h: u64, rate: u64, volume: u64, card: str, why: str }
+
+fn Speaker.none(rate: u64) -> Speaker { Speaker { h: 0, rate: rate, volume: 50, card: "", why: "" } }
+
+fn Speaker.set(mut p: Speaker, on: bool, volume: u64, card: str) needs { Native } {
+    p.volume = volume
+    if p.h != 0 && (!on || card != p.card) { p.close() }
+    p.why = ""
+    if !on || p.h != 0 { return }
+    p.card = card.clone()
+    p.h = Native.snd_open(std.bytes.of_str(card), 1i32, p.rate.to_u32(), 2u32)
+    if p.h == 0 { p.why = ", no monitor: ${why_not()}" }
+}
+
+fn Speaker.close(mut p: Speaker) needs { Native } {
+    if p.h != 0 { Native.snd_drop(p.h); Native.snd_close(p.h) }
+    p.h = 0
+}
+
+/// A little behind the radio, so that no gaps arise; the two cards never run equally fast.
+fn Speaker.play(mut p: Speaker, heard: [f32]) needs { Native } {
+    if p.h == 0 { return }
+    let left = Native.snd_left(p.h)
+    if left > (p.rate / 4).to_i64() { return }
+    let start: Vec<i16> = []
+    if left <= 0 { for _ in 0..p.rate / 20 * 2 { start.push(0i16) } }
+    let out = at_volume(move start, heard, p.volume)
+    if Native.snd_write(p.h, out) < 0 { p.close(); p.why = ", no monitor: the sound card is gone" }
+}
+
+/// Adds the sound for both ears.
+fn at_volume(move start: Vec<i16>, heard: [f32], volume: u64) -> Vec<i16> {
+    let out = start
+    let k = volume.to_f32() / 100.0f32
+    for x in heard {
+        let v = (std.f32.clamp(x * k, -1.0f32, 1.0f32) * 32767.0f32).round().to_i16()
+        out.push(v)
+        out.push(v)
+    }
+    out
+}
+
+test "volume of the monitor" {
+    let heard: Vec<f32> = [0.5f32, -0.8f32]
+    assert at_volume([], heard, 50) == [8192i16, 8192i16, -13107i16, -13107i16]
+    assert at_volume([], heard, 200) == [32767i16, 32767i16, -32767i16, -32767i16]
+    assert at_volume([0i16], heard, 0) == [0i16, 0i16, 0i16, 0i16, 0i16]
+}
+
 const READ: u64 = 19200
 /// A packet that found no free moment for so long is dropped.
 const STALE_NS: u64 = 60000000000
@@ -134,7 +184,10 @@ fn sound_session(slot: u64, job: Job, cmds: std.sync.Channel<Cmd>, out: std.sync
 }
 
 fn on_air(slot: u64, job: Job, spec: aprs_core.ModemSpec, ear: u64, mouth: u64, chans: u64, move ptt: Ptt, cmds: std.sync.Channel<Cmd>, out: std.sync.Channel<Event>) -> After needs { std.sys.Net, std.sys.Dns, std.sys.Clock, Native } {
-    let after = modem_loop(slot, job, spec, ear, mouth, chans, mut ptt, cmds, out)
+    let speaker = Speaker.none(spec.rate)
+    if job.snd.monitor { speaker.set(true, job.snd.loudness(), job.snd.speaker.trim()) }
+    let after = modem_loop(slot, job, spec, ear, mouth, chans, mut ptt, mut speaker, cmds, out)
+    speaker.close()
     // Every way out of the loop passes here: no sound, and the radio receives.
     if mouth != 0 { Native.snd_drop(mouth) }
     ptt.close()
@@ -144,7 +197,7 @@ fn on_air(slot: u64, job: Job, spec: aprs_core.ModemSpec, ear: u64, mouth: u64, 
     after
 }
 
-fn modem_loop(slot: u64, job: Job, spec: aprs_core.ModemSpec, ear: u64, mouth: u64, chans: u64, mut ptt: Ptt, cmds: std.sync.Channel<Cmd>, out: std.sync.Channel<Event>) -> After needs { std.sys.Net, std.sys.Dns, std.sys.Clock, Native } {
+fn modem_loop(slot: u64, job: Job, spec: aprs_core.ModemSpec, ear: u64, mouth: u64, chans: u64, mut ptt: Ptt, mut speaker: Speaker, cmds: std.sync.Channel<Cmd>, out: std.sync.Channel<Event>) -> After needs { std.sys.Net, std.sys.Dns, std.sys.Clock, Native } {
     let modem = aprs_core.Modem.new(spec)
     let s = job.snd
     let lead = std.num.clamp(whole(s.lead), 20, 5000)
@@ -185,6 +238,7 @@ fn modem_loop(slot: u64, job: Job, spec: aprs_core.ModemSpec, ear: u64, mouth: u
                     else if s.tunes() && job.send && snd.ptt == s.ptt && snd.ptt_port == s.ptt_port && snd.ptt_arg == s.ptt_arg { tuned(slot, hz, ptt.tune(hz), out) }
                     else { tune_once(slot, snd, hz, out) }
                 }
+                .Listen { on, volume, card } => speaker.set(on, volume, card)
                 .Tone { which } => if which == 9 { if talking && tone != 9 { limit = 0 } } else if job.send && !talking { tone = which }
             }
             .Err(.Closed) => return .Quit
@@ -202,6 +256,7 @@ fn modem_loop(slot: u64, job: Job, spec: aprs_core.ModemSpec, ear: u64, mouth: u
             if s.duplex || !talking && now >= deaf {
                 let view: [i16] = std.buf.slice<i16>(part, 0, n.to_u64())
                 let heard = from_card(view, chans, s.ear)
+                speaker.play(heard)
                 let was = modem.busy()
                 let caught: Vec<aprs_core.Caught> = modem.hear(heard)
                 if !was && caught.is_empty() { loud = 0.0f64 }
@@ -271,7 +326,7 @@ fn modem_loop(slot: u64, job: Job, spec: aprs_core.ModemSpec, ear: u64, mouth: u
             let (peak, _) = modem.level()
             let pc = (peak * 100.0).round().to_u64()
             let text = if talking { if tone != 9 { "sending a test tone" } else { "sending" } } else {
-                "${if modem.busy() { "signal" } else { "listening" }}, level ${pc} %${if pc >= 98 { ", too loud" } else { "" }}${if queue.is_empty() { "" } else { ", ${queue.len()} waiting" }}${extra}"
+                "${if modem.busy() { "signal" } else { "listening" }}, level ${pc} %${if pc >= 98 { ", too loud" } else { "" }}${if queue.is_empty() { "" } else { ", ${queue.len()} waiting" }}${extra}${speaker.why}"
             }
             if text != told { say(out, slot, true, job.send, text); told = text }
         }
