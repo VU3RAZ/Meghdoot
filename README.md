@@ -92,6 +92,9 @@ far off the last one was.
 Every interface has a number, and its own settings: several can be open at once, and a change goes to that interface only.
 If two sound modems want the same sound card or push-to-talk port, the cards say so.
 
+A radio on CI-V, Yaesu, Kenwood, FT-817 or Hamlib control is asked for its frequency and mode while the modem runs, and the
+card shows them, folded or not. For this the port is opened with sending off, too; choose VOX to leave it alone.
+
 The **Monitor** key plays what the radio hears on the computer's speaker while the modem decodes. Volume and key act at once;
 Save keeps them. The sound card for it is under Settings, "Monitor: where you listen". It never plays into a card that leads
 to a transmitter, and is silent while Meghdoot sends.

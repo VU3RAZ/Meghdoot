@@ -88,7 +88,7 @@ pub enum Msg {
 /// What an interface is doing.
 /// `open`, `signal` and `spots`: what its card shows, the settings among it.
 /// `tx` and `rx`: until when the lamps are lit. `sent`: the last position on short wave; `owed`: where we stopped is still to be told there.
-pub struct State { wanted: bool, up: bool, ready: bool, text: str, packets: u64, tx: u64, rx: u64, scope: Option<aprs_core.Scope>, dial: u64, dialled: str, sent: u64, owed: bool, open: bool, signal: bool, spots: bool }
+pub struct State { wanted: bool, up: bool, ready: bool, text: str, packets: u64, tx: u64, rx: u64, scope: Option<aprs_core.Scope>, dial: u64, mode: str, dialled: str, sent: u64, owed: bool, open: bool, signal: bool, spots: bool }
 
 pub struct App {
     set: Settings
@@ -197,7 +197,7 @@ const SECOND: u64 = 1000000000
 
 pub fn App.new(move set: Settings, move map: MapData, move icons: Icons) -> App {
     let states: Vec<State> = []
-    for _ in 0..SLOTS { states.push(State { wanted: false, up: false, ready: false, text: "stopped", packets: 0, tx: 0, rx: 0, scope: .None, dial: 0, dialled: "", sent: 0, owed: false, open: false, signal: true, spots: false }) }
+    for _ in 0..SLOTS { states.push(State { wanted: false, up: false, ready: false, text: "stopped", packets: 0, tx: 0, rx: 0, scope: .None, dial: 0, mode: "", dialled: "", sent: 0, owed: false, open: false, signal: true, spots: false }) }
     let a = App {
         set: move set, db: aprs_core.Db.new(), map: move map, icons: move icons, tab: .Stations,
         states: states, gate: aprs_core.Gate.new(), ports: [], looked: false, ears: [], mouths: [],
@@ -746,7 +746,13 @@ fn App.tick(mut a: App, links: Vec<std.sync.Channel<Cmd>>, events: std.sync.Chan
         let got = events.try_recv()
         match move got {
             .Ok(e) => match move e {
-                .Link { slot, up, ready, text } => { a.states[slot].up = up; a.states[slot].ready = ready; a.states[slot].text = text }
+                .Link { slot, up, ready, text } => {
+                    // A stopped modem does not know where the knob is.
+                    if a.states[slot].up && !up { a.states[slot].dial = 0; a.states[slot].mode = "" }
+                    a.states[slot].up = up
+                    a.states[slot].ready = ready
+                    a.states[slot].text = text
+                }
                 .Place { fix } => {
                     // RMC sentences have no altitude; keep the last one.
                     if !fix.has_alt { fix.has_alt = a.fix.has_alt; fix.alt_m = a.fix.alt_m; fix.sats = a.fix.sats; fix.hdop = a.fix.hdop }
@@ -767,6 +773,12 @@ fn App.tick(mut a: App, links: Vec<std.sync.Channel<Cmd>>, events: std.sync.Chan
                 }
                 .Looking { text } => a.scanning = text
                 .Found { radio } => { a.radios.push(radio.clone()); a.radios.sort_by { p, q => p.dev.cmp(q.dev) } }
+                .Radio { slot, hz, mode } => {
+                    // The knob was turned since.
+                    if hz != a.states[slot].dial && a.states[slot].dialled.starts_with("Radio is on") { a.states[slot].dialled = "" }
+                    a.states[slot].dial = hz
+                    a.states[slot].mode = mode
+                }
                 .Dial { slot, hz, text } => { a.states[slot].dial = hz; a.states[slot].dialled = text }
                 .Picture { slot, scope } => a.states[slot].scope = .Some(scope)
                 .Daylight { on } => { if a.daylight != on { a.daylight = on; a.dress = true } }

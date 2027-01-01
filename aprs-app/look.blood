@@ -1,0 +1,215 @@
+namespace aprs_app
+
+// What the radio's dial shows. The modem asks again and again, but never waits for the answer: its sound has to go on.
+
+/// One question at a time: 0 for the frequency, 1 for the mode, 2 for data mode.
+struct Look { step: u64, waiting: bool, at: u64, got: Vec<u8>, misses: u64, refused: u64, hz: u64, mode: str, data: bool, told: str }
+
+enum Reply { Wait, No, Hz { hz: u64 }, Mode { name: str }, Both { hz: u64, name: str }, Data { on: bool } }
+
+fn Look.new() -> Look { Look { step: 0, waiting: false, at: 0, got: [], misses: 0, refused: 0, hz: 0, mode: "", data: false, told: "" } }
+
+/// From the answer to the next question, and how long an answer may take.
+const LOOK_GAP: u64 = 300000000
+const LOOK_WAIT: u64 = 400000000
+
+fn civ_mode(m: u8) -> str {
+    match m { 0u8 => "LSB", 1u8 => "USB", 2u8 => "AM", 3u8 => "CW", 4u8 => "RTTY", 5u8 => "FM", 6u8 => "WFM", 7u8 => "CW-R", 8u8 => "RTTY-R", 0x12u8 => "PSK", 0x13u8 => "PSK-R", 0x17u8 => "DV", _ => "" }
+}
+fn yaesu_mode(m: str) -> str {
+    match m { "1" => "LSB", "2" => "USB", "3" => "CW", "4" => "FM", "5" => "AM", "6" => "RTTY", "7" => "CW-R", "8" => "LSB data", "9" => "RTTY-R", "A" => "FM data", "B" => "FM narrow", "C" => "USB data", "D" => "AM narrow", "E" => "C4FM", _ => "" }
+}
+fn kenwood_mode(m: str) -> str { match m { "1" => "LSB", "2" => "USB", "3" => "CW", "4" => "FM", "5" => "AM", "6" => "FSK", "7" => "CW-R", "9" => "FSK-R", _ => "" } }
+fn ft817_mode(m: u8) -> str {
+    match m & 0x7Fu8 { 0u8 => "LSB", 1u8 => "USB", 2u8 => "CW", 3u8 => "CW-R", 4u8 => "AM", 6u8 => "WFM", 8u8 => "FM", 0x0Au8 => "digital", 0x0Cu8 => "packet", _ => "" }
+}
+/// PKTUSB is what Hamlib calls USB in data mode.
+fn hamlib_mode(m: str) -> str { if m.starts_with("PKT") && m.len() > 3 { "${m[3..]} data" } else { m.clone() } }
+
+fn questions(kind: str) -> u64 { match kind { "civ" | "kenwood" => 3, "yaesu" | "rigctl" => 2, "ft817" => 1, _ => 0 } }
+
+fn question(kind: str, arg: u64, step: u64) -> Vec<u8> {
+    if kind == "civ" { return civ_frame(arg, if step == 0 { [3u8] } else if step == 1 { [4u8] } else { [0x1Au8, 6u8] }) }
+    if kind == "ft817" { return [0u8, 0u8, 0u8, 0u8, 3u8] }
+    bytes_of(match kind {
+        "yaesu" => if step == 0 { "FA;" } else { "MD0;" }
+        "kenwood" => if step == 0 { "FA;" } else if step == 1 { "MD;" } else { "DA;" }
+        _ => if step == 0 { "f\n" } else { "m\n" }
+    })
+}
+
+/// What has come so far as an answer to question `step`.
+fn reply(kind: str, arg: u64, step: u64, got: [u8]) -> Reply {
+    if kind == "civ" {
+        let i = 0u64
+        while i + 5 < got.len() {
+            if got[i] != 0xFEu8 || got[i + 1] != 0xFEu8 || got[i + 2] == 0xFEu8 { i += 1; continue }
+            let end = i + 4
+            while end < got.len() && got[end] != 0xFDu8 { end += 1 }
+            if end >= got.len() { return .Wait }
+            if got[i + 2] == 0xE0u8 && got[i + 3].to_u64() == arg {
+                let body = got[i + 4..end]
+                if step == 0 && body[0] == 3u8 && body.len() == 6 { return .Hz { hz: civ_number(body[1..]) } }
+                if step == 1 && body[0] == 4u8 && body.len() >= 2 { return .Mode { name: civ_mode(body[1]) } }
+                if step == 2 && body[0] == 0x1Au8 && body.len() >= 3 && body[1] == 6u8 { return .Data { on: body[2] != 0u8 } }
+                if body[0] == 0xFAu8 { return .No }
+            }
+            i = end + 1
+        }
+        return .Wait
+    }
+    if kind == "ft817" {
+        if got.len() < 5 { return .Wait }
+        return match old_yaesu(got) { .Some((hz, m)) => .Both { hz: hz, name: ft817_mode(m) }, .None => .No }
+    }
+    let t = std.text.from_utf8_lossy(got)
+    if kind == "rigctl" {
+        if !t.ends_with("\n") { return .Wait }
+        if t.contains("RPRT") { return .No }
+        let lines = t.trim().split("\n")
+        if step == 0 { return .Hz { hz: whole(lines[0].trim()) } }
+        return if lines.len() < 2 { .Wait } else { .Mode { name: hamlib_mode(lines[0].trim()) } }
+    }
+    let start = if step == 0 { "FA" } else if step == 2 { "DA" } else if kind == "yaesu" { "MD0" } else { "MD" }
+    let parts = t.split(";")
+    // The last one is not finished yet.
+    for i in 0..parts.len() - 1 {
+        let p = parts[i]
+        if p.ends_with("?") { return .No }
+        if !p.starts_with(start) || p.len() == start.len() { continue }
+        let rest = p[start.len()..]
+        if step == 0 { return .Hz { hz: whole(rest) } }
+        if step == 2 { return .Data { on: rest != "0" } }
+        return .Mode { name: if kind == "yaesu" { yaesu_mode(rest) } else { kenwood_mode(rest) } }
+    }
+    .Wait
+}
+
+/// Adds what the radio has sent, without waiting.
+fn Ptt.take(p: Ptt, mut got: Vec<u8>) needs { std.sys.Net, Native } {
+    if p.rig is .Some(fd) {
+        let more = std.bytes.Bytes.new()
+        if (std.sys.Net.readable(fd) ?? 0) > 0 { let _ = std.sys.Net.recv_upto(fd, mut more, 4096) ?? 0 }
+        for b in more.view_of() { got.push(b) }
+        return
+    }
+    if p.port == 0 { return }
+    let part = std.buf.filled<u8>(256, 0u8)
+    let n = {
+        let into: [u8] = std.buf.slice_mut<u8>(mut part, 0, 256)
+        Native.ptt_read(p.port, mut into)
+    }
+    if n <= 0 { return }
+    let view: [u8] = std.buf.slice<u8>(part, 0, n.to_u64())
+    for b in view { got.push(b) }
+}
+
+fn Look.ask(mut l: Look, p: Ptt, now: u64) needs { std.sys.Net, Native } {
+    // What came late belongs to something else.
+    p.take(mut l.got)
+    l.got = []
+    let q = question(p.kind, p.arg, l.step)
+    if p.rig is .Some(fd) { let _ = try std.sys.Net.send(fd, q) } else { let _ = Native.ptt_write(p.port, q) }
+    l.waiting = true
+    l.at = now + LOOK_WAIT
+}
+
+/// Takes an answer, and puts the next question when it is time. Gives back what is new for the window.
+fn Look.turn(mut l: Look, p: Ptt, now: u64) -> Option<(u64, str)> needs { std.sys.Net, Native } {
+    let n = questions(p.kind)
+    if n == 0 { return .None }
+    if !l.waiting {
+        if now >= l.at { l.ask(p, now) }
+        return .None
+    }
+    p.take(mut l.got)
+    let r = reply(p.kind, p.arg, l.step, l.got)
+    l.hear(r, n, now)
+}
+
+fn Look.hear(mut l: Look, r: Reply, n: u64, now: u64) -> Option<(u64, str)> {
+    match r {
+        .Wait => {
+            if now < l.at { return .None }
+            l.misses += 1
+        }
+        // Without data mode, or without an answer just now.
+        .No => { if l.step == 2 { l.refused += 1; l.data = false } }
+        .Hz { hz } => { l.hz = hz; l.misses = 0 }
+        .Mode { name } => { l.mode = name.clone(); l.misses = 0 }
+        .Both { hz, name } => { l.hz = hz; l.mode = name.clone(); l.misses = 0 }
+        .Data { on } => { l.data = on; l.misses = 0; l.refused = 0 }
+    }
+    l.waiting = false
+    l.step = (l.step + 1) % n
+    if l.step == 2 && l.refused >= 2 { l.step = 0 }
+    l.at = now + LOOK_GAP
+    if l.misses >= 3 {
+        // Switched off, perhaps: ask less often.
+        l.step = 0
+        l.at = now + 3000000000
+        l.hz = 0
+        l.mode = ""
+        l.data = false
+        if l.told == "-" { return .None }
+        l.told = "-"
+        return .Some((0u64, "does not answer"))
+    }
+    // The first time everything has to be known.
+    if l.hz == 0 || l.told.is_empty() && l.step != 0 || l.told == "-" && l.step != 0 { return .None }
+    let mode = "${l.mode}${if l.data { " data" } else { "" }}"
+    let text = "${l.hz} ${mode}"
+    if text == l.told { return .None }
+    l.told = text
+    .Some((l.hz, mode))
+}
+
+/// Lets an answer that is on its way come in, so that it is not taken for another one.
+fn Look.finish(mut l: Look, p: Ptt) needs { std.sys.Net, std.sys.Clock, Native } {
+    while l.waiting && std.sys.Clock.now() < l.at {
+        p.take(mut l.got)
+        if !(reply(p.kind, p.arg, l.step, l.got) is .Wait) { break }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    l.waiting = false
+    l.step = 0
+    l.at = std.sys.Clock.now() + LOOK_GAP
+    l.told = ""
+}
+
+test "what the dial shows" {
+    let echo: Vec<u8> = civ_frame(0x94, [3u8])
+    assert reply("civ", 0x94, 0, echo) is .Wait
+    for b in [0xFEu8, 0xFEu8, 0xE0u8, 0x94u8, 3u8, 0u8, 0x76u8, 0x14u8, 0x10u8, 0u8] { echo.push(b) }
+    assert reply("civ", 0x94, 0, echo) is .Wait
+    echo.push(0xFDu8)
+    assert match reply("civ", 0x94, 0, echo) { .Hz { hz } => hz == 10147600, _ => false }
+    assert reply("civ", 0x94, 1, echo) is .Wait
+    assert match reply("civ", 0x94, 1, [0xFEu8, 0xFEu8, 0xE0u8, 0x94u8, 4u8, 1u8, 2u8, 0xFDu8]) { .Mode { name } => name == "USB", _ => false }
+    assert match reply("civ", 0x94, 2, [0xFEu8, 0xFEu8, 0xE0u8, 0x94u8, 0x1Au8, 6u8, 1u8, 1u8, 0xFDu8]) { .Data { on } => on, _ => false }
+    assert reply("civ", 0x94, 2, [0xFEu8, 0xFEu8, 0xE0u8, 0x94u8, 0xFAu8, 0xFDu8]) is .No
+    assert match reply("yaesu", 0, 0, std.bytes.of_str("FA014074000;")) { .Hz { hz } => hz == 14074000, _ => false }
+    assert reply("yaesu", 0, 0, std.bytes.of_str("FA0140")) is .Wait
+    assert match reply("yaesu", 0, 1, std.bytes.of_str("MD0C;")) { .Mode { name } => name == "USB data", _ => false }
+    assert match reply("kenwood", 0, 1, std.bytes.of_str("MD2;")) { .Mode { name } => name == "USB", _ => false }
+    assert reply("kenwood", 0, 2, std.bytes.of_str("?;")) is .No
+    assert match reply("rigctl", 0, 1, std.bytes.of_str("PKTUSB\n3000\n")) { .Mode { name } => name == "USB data", _ => false }
+    assert reply("rigctl", 0, 1, std.bytes.of_str("USB\n")) is .Wait
+    assert match reply("ft817", 0, 0, [1u8, 0x40u8, 0x74u8, 0u8, 1u8]) { .Both { hz, name } => hz == 14074000 && name == "USB", _ => false }
+}
+
+test "news of the dial" {
+    let l = Look.new()
+    assert l.hear(.Hz { hz: 7074000 }, 3, 1) is .None
+    assert l.hear(.Mode { name: "USB" }, 3, 2) is .None
+    assert l.hear(.Data { on: true }, 3, 3) == .Some((7074000u64, "USB data"))
+    assert l.hear(.Hz { hz: 7074000 }, 3, 4) is .None
+    l.step = 0
+    assert l.hear(.Hz { hz: 7074100 }, 3, 5) == .Some((7074100u64, "USB data"))
+    // Three questions in a row without an answer.
+    let late = 10000000000u64
+    l.at = 0
+    assert l.hear(.Wait, 3, late) is .None && l.hear(.Wait, 3, late * 2) is .None
+    assert l.hear(.Wait, 3, late * 3) == .Some((0u64, "does not answer"))
+    assert l.hear(.Wait, 3, late * 4) is .None
+}

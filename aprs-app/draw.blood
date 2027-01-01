@@ -378,6 +378,17 @@ test "points of the compass" {
     assert compass_point(0.0) == "N" && compass_point(22.0) == "N" && compass_point(23.0) == "NE" && compass_point(84.4) == "E" && compass_point(225.0) == "SW" && compass_point(359.9) == "N"
 }
 
+/// The radio's name, and the frequency and mode on its dial.
+fn radio_line(k: Skin, f: Iface, s: State, mut v: ui.View<Msg>) {
+    if !f.snd.radio.is_empty() { small(k, mut v, "radio", f.snd.radio, k.accent()) }
+    if s.dial != 0 {
+        v.row("dial", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.text("mhz", "${mhz(s.dial)} MHz", v.style(ui.Style { color: .Some(k.ink()), font: ui.Font { scale: 1.15, face: ui.FACE_SEMIBOLD } }))
+            if !s.mode.is_empty() { v.text("mode", s.mode, v.style(ui.Style { color: .Some(k.teal()), font: ui.Font { scale: 1.0, face: ui.FACE_SEMIBOLD } })) }
+        }
+    } else if s.up && !s.mode.is_empty() { small(k, mut v, "mute", "The radio ${s.mode}", k.red()) }
+}
+
 /// Listening to the radio on the computer's speaker, with its volume.
 fn monitor(a: App, f: Iface, mut v: ui.View<Msg>) {
     let k = a.skin()
@@ -395,7 +406,7 @@ fn monitor(a: App, f: Iface, mut v: ui.View<Msg>) {
 fn card_body(a: App, f: Iface, mut v: ui.View<Msg>) {
     let k = a.skin()
     let s = a.states[f.slot]
-    if !f.snd.radio.is_empty() { small(k, mut v, "radio", f.snd.radio, k.accent()) }
+    if f.proto == .Sound { radio_line(k, f, s, mut v) }
     small(k, mut v, "where", if f.host.is_empty() { "no address yet" } else if f.local() { f.host.clone() } else { "${f.host}, ${if f.serial() { "speed" } else { "port" }} ${f.port}" }, k.muted())
     small(k, mut v, "state", state_text(a, f), if s.up { k.teal() } else { k.faint() })
     if f.proto == .Gps && s.up { compass(a, mut v) }
@@ -472,7 +483,7 @@ fn ports(a: App, mut v: ui.View<Msg>) {
                 }
                 if f.folded {
                     small(k, mut v, "state", state_text(a, f), if s.up { k.teal() } else { k.faint() })
-                    if !f.snd.radio.is_empty() || s.dial != 0 { small(k, mut v, "radio", "${f.snd.radio}${if s.dial != 0 { "${if f.snd.radio.is_empty() { "" } else { ", " }}${mhz(s.dial)} MHz" } else { "" }}", k.muted()) }
+                    if f.proto == .Sound { radio_line(k, f, s, mut v) }
                     if f.proto == .Gps && s.up { compass(a, mut v) }
                 } else { card_body(a, f, mut v) }
             }

@@ -29,6 +29,8 @@ pub enum Event {
     Looking { text: str }
     Found { radio: Radio }
     /// How setting the radio went; `hz` is 0 when it did not.
+    /// Where the radio is now, as it says itself; 0 when it does not answer.
+    Radio { slot: u64, hz: u64, mode: str }
     Dial { slot: u64, hz: u64, text: str }
     /// A picture of what the sound modem hears.
     Picture { slot: u64, scope: aprs_core.Scope }

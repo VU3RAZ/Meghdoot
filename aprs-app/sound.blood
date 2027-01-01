@@ -158,6 +158,16 @@ const LONGEST: u64 = 10
 
 struct Waiting { frame: Vec<u8>, since: u64 }
 
+/// While sending is off the port is opened only to read the dial, and the modem does without it if need be.
+fn open_for(job: Job) -> Result<Ptt, str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, Native } {
+    let quiet = Sound { ptt: "vox", ..job.snd.clone() }
+    if !job.send && !job.snd.tunes() { return Ptt.open(quiet) }
+    match Ptt.open(job.snd.clone()) {
+        .Ok(p) => .Ok(move p)
+        .Err(why) => if job.send { .Err(why.clone()) } else { Ptt.open(quiet) }
+    }
+}
+
 fn sound_session(slot: u64, job: Job, cmds: std.sync.Channel<Cmd>, out: std.sync.Channel<Event>) -> After needs { std.sys.Net, std.sys.Dns, std.sys.Clock, Native } {
     let spec = job.snd.spec()
     if !spec.fault().is_empty() { return .Lost { why: spec.fault() } }
@@ -172,9 +182,7 @@ fn sound_session(slot: u64, job: Job, cmds: std.sync.Channel<Cmd>, out: std.sync
         Native.snd_close(ear)
         return .Lost { why: "output: ${why}" }
     }
-    // Nothing of the radio's port is touched while sending is off.
-    let quiet = Sound { ptt: "vox", ..job.snd.clone() }
-    let after: After = match Ptt.open(if job.send { job.snd.clone() } else { quiet }) {
+    let after: After = match open_for(job) {
         .Err(why) => After.Lost { why: why.clone() }
         .Ok(p) => on_air(slot, job, spec, ear, mouth, chans.to_u64(), move p, cmds, out)
     }
@@ -224,6 +232,7 @@ fn modem_loop(slot: u64, job: Job, spec: aprs_core.ModemSpec, ear: u64, mouth: u
     // Loudest since somebody began to send.
     let loud: f64 = 0.0
     let part = std.buf.filled<i16>(READ, 0i16)
+    let look = Look.new()
     loop {
         match cmds.recv_timeout(15 * MS) {
             .Ok(c) => match c {
@@ -235,7 +244,7 @@ fn modem_loop(slot: u64, job: Job, spec: aprs_core.ModemSpec, ear: u64, mouth: u
                 }
                 .Tune { snd, hz } => {
                     if talking { tuned(slot, hz, .Err("wait until sending has ended"), out) }
-                    else if s.tunes() && job.send && snd.ptt == s.ptt && snd.ptt_port == s.ptt_port && snd.ptt_arg == s.ptt_arg { tuned(slot, hz, ptt.tune(hz), out) }
+                    else if s.tunes() && ptt.kind != "vox" && snd.ptt == s.ptt && snd.ptt_port == s.ptt_port && snd.ptt_arg == s.ptt_arg { look.finish(ptt); tuned(slot, hz, ptt.tune(hz), out) }
                     else { tune_once(slot, snd, hz, out) }
                 }
                 .Listen { on, volume, card } => speaker.set(on, volume, card)
@@ -267,6 +276,8 @@ fn modem_loop(slot: u64, job: Job, spec: aprs_core.ModemSpec, ear: u64, mouth: u
                 }
             }
         } else if now > heard_at + 5000 * MS { return .Lost { why: "no sound comes from the input" } }
+        // Ask the radio where it is, unless it sends.
+        if !talking && now >= deaf { if look.turn(ptt, now) is .Some((hz, mode)) { let _ = out.send(Event.Radio { slot: slot, hz: hz, mode: mode }) } }
         // Talk.
         if talking {
             if played < sound.len() {
@@ -295,7 +306,7 @@ fn modem_loop(slot: u64, job: Job, spec: aprs_core.ModemSpec, ear: u64, mouth: u
             dice = dice ^ (dice >> 7)
             dice = dice ^ ((dice & 0x7FFFFFFFFFF) << 17)
             let free = s.duplex || !modem.busy() && now >= deaf && dice % 256 <= chance
-            if free && (tone != 9 || !queue.is_empty()) {
+            if free && !look.waiting && (tone != 9 || !queue.is_empty()) {
                 let raw = if tone != 9 { aprs_core.test_sound(spec, tone, 5000, tilt) } else {
                     let frames: Vec<Vec<u8>> = []
                     let bits = 0u64
