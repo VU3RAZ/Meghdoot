@@ -1,0 +1,26 @@
+namespace aprs_core
+
+// Objects of our own: things on the map that send nothing themselves.
+
+/// A name as it goes on the air: up to 9 plain characters. Empty when nothing usable is left.
+pub fn object_name(name: str) -> str { tidy(name.replace("*", "").replace("_", ""), 9) }
+
+/// Text of an object packet. `stamp` is day, hour and minute, "DDHHMM" in UTC. With `live` false
+/// it takes the object off the maps of others.
+pub fn object_info(name: str, live: bool, stamp: str, lat: f64, lon: f64, sign: str, comment: str) -> str {
+    let n = object_name(name)
+    while n.len() < 9 { n.push(" ") }
+    let place = position_info(lat, lon, sign[0..1], sign[1..2], tidy(comment, 43))
+    // Without the "=" that marks a position of the sender.
+    ";${n}${if live { "*" } else { "_" }}${stamp}z${place[1..]}"
+}
+
+test "objects come back as sent" {
+    let s = object_info("Net Control", true, "311745", 28.5, -77.25, "/-", "on 145.500")
+    assert s == ";Net Contr*311745z2830.00N/07715.00W-on 145.500"
+    let .Some(r) = decode_line("ME>APZBLD:${s}") else { assert false; return }
+    assert r.kind is .Object && r.live && r.name == "Net Contr" && r.text == "on 145.500" && r.lon < -77.249
+    let .Some(k) = decode_line("ME>APZBLD:${object_info("A", false, "311745", 28.5, 77.0, "/-", "")}") else { assert false; return }
+    assert k.name == "A" && !k.live
+    assert object_name(" *_ ") == "" && object_name("a_b*c") == "abc"
+}

@@ -1,0 +1,281 @@
+namespace aprs_app
+
+// Keeps what was heard and sent: day files, the built-in SQLite database, or a database server
+// through its own command line program (psql or mysql), which also looks after passwords.
+
+pub struct RecordSet { log: bool, days: u64, kind: str, to: str, restore: u64 }
+
+pub enum Rec {
+    Use { set: RecordSet }
+    /// `at` is wall clock time in nanoseconds.
+    Line { at: i64, port: str, sent: bool, line: Vec<u8> }
+    Quit
+}
+
+struct Row { at: i64, port: str, sent: bool, line: Vec<u8> }
+
+const SEC: i64 = 1000000000
+/// Rows kept waiting while a database does not answer.
+const MAX_ROWS_WAITING: u64 = 20000
+
+fn stamp(at: i64, fmt: str) -> str { std.time.format_civil(std.time.utc(std.time.Timestamp { ns: at }), fmt) }
+
+/// One line of a day file.
+fn log_line(r: Row) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in std.bytes.of_str("${stamp(r.at, "%Y-%m-%d %H:%M:%S")}Z\t${r.port}\t${if r.sent { "tx" } else { "rx" }}\t") { out.push(c) }
+    for c in r.line { out.push(if c == 10u8 || c == 13u8 { 32u8 } else { c }) }
+    out.push(10u8)
+    out
+}
+
+/// The packet in a line of a day file; other lines stay as they are.
+pub fn packet_of(line: str) -> str {
+    let b = std.bytes.of_str(line)
+    if b.len() < 24 || b[4] != 45u8 || b[19] != 90u8 || b[20] != 9u8 { return line.clone() }
+    let tabs = 0u64
+    for i in 0..b.len() { if b[i] == 9u8 { tabs += 1; if tabs == 3 { return line[i + 1..].clone() } } }
+    line.clone()
+}
+
+fn hex_of(s: str) -> str {
+    let out: Vec<u8> = []
+    let digits = std.bytes.of_str("0123456789abcdef")
+    for c in std.bytes.of_str(s) {
+        // Databases do not take a zero byte in a text.
+        if c == 0u8 { continue }
+        out.push(digits[(c >> 4).to_u64()])
+        out.push(digits[(c & 15u8).to_u64()])
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Statements for a database server. Texts travel as hexadecimal digits, so nothing that comes
+/// from the air can be taken for SQL.
+fn server_sql(rows: Vec<Row>, mysql: bool) -> str {
+    let text: Vec<str> = if mysql { ["CONVERT(X'", "' USING utf8mb4)"] } else { ["convert_from(decode('", "','hex'),'UTF8')"] }
+    let out = "CREATE TABLE IF NOT EXISTS aprs_packets (t BIGINT, port VARCHAR(60), sent SMALLINT, source VARCHAR(20), lat DOUBLE PRECISION, lon DOUBLE PRECISION, line TEXT)${if mysql { " CHARACTER SET utf8mb4" } else { "" }};\nBEGIN;\n"
+    for r in rows {
+        let (from, lat, lon) = facts(r)
+        let line = std.text.from_utf8_lossy(r.line)
+        out.push("INSERT INTO aprs_packets VALUES (${r.at / SEC},${text[0]}${hex_of(r.port)}${text[1]},${if r.sent { "1" } else { "0" }},${text[0]}${hex_of(from)}${text[1]},${lat},${lon},${text[0]}${hex_of(line)}${text[1]});\n")
+    }
+    out.push("COMMIT;\n")
+    out
+}
+
+/// Sender and position, "NULL" when there is none.
+fn facts(r: Row) -> (str, str, str) {
+    match aprs_core.decode_bytes(r.line, 0) {
+        .Some(d) => (if d.from.len() <= 20 { d.from.clone() } else { d.from[0..0].clone() }, if d.has_pos { "${d.lat}" } else { "NULL" }, if d.has_pos { "${d.lon}" } else { "NULL" })
+        .None => ("", "NULL", "NULL")
+    }
+}
+
+/// "host=a user=b dbname=c port=1" as options of the mysql program.
+fn mysql_args(to: str) -> Vec<str> {
+    let out: Vec<str> = ["--batch", "--connect-timeout=5", "--default-character-set=utf8mb4"]
+    let db = ""
+    for w in to.split(" ") {
+        let eq = std.bytes.find_byte(std.bytes.of_str(w), 0, w.len(), 61u8)
+        if eq >= w.len() { if !w.is_empty() && !w.starts_with("-") { db = w.clone() }; continue }
+        let k = w[0..eq].clone()
+        let v = w[eq + 1..].clone()
+        if k == "dbname" { db = v } else if k == "host" || k == "user" || k == "port" || k == "socket" { out.push("--${k}=${v}") }
+    }
+    if !db.is_empty() { out.push("--database=${db}") }
+    out
+}
+
+/// Runs a program without a window. The text is empty when all went well.
+fn run_quiet(program: str, args: Vec<str>) -> str needs { std.sys.Process, Native } {
+    if std.os.windows() {
+        let line = "\"${program}.exe\""
+        for g in args { line.push(" \"${g.replace("\"", "")}\"") }
+        return if Native.run(std.bytes.of_str(line)) != 0 { "" } else { "${program} reported an error, or is not installed" }
+    }
+    let c = std.sys.command(program)
+    c.args = args.clone()
+    c.timeout_ns = 60000000000
+    match try std.sys.Process.run_status(c) {
+        .Ok(o) => {
+            if o.status == (std.sys.Exit.Code { code: 0u8 }) && !o.timed_out { return "" }
+            let first = "${program} failed"
+            for l in o.stderr.lines() { if !l.trim().is_empty() { first = l.trim(); break } }
+            if first.len() > 160 { std.text.from_utf8_lossy(std.bytes.of_str(first)[0..160]) } else { first }
+        }
+        .Err(_) => "${program} is not installed"
+    }
+}
+
+fn send_server(dir: str, set: RecordSet, rows: Vec<Row>) -> str needs { std.sys.Fs, std.sys.Process, Native } {
+    let mysql = set.kind == "mysql"
+    let path = "${dir}/batch.sql"
+    if (try std.sys.write_text(path, server_sql(rows, mysql))).is_err() { return "cannot write to ${dir}" }
+    let bad = if mysql {
+        let args = mysql_args(set.to)
+        args.push("--execute=source ${path}")
+        let e = run_quiet("mysql", args)
+        if e.contains("not installed") { run_quiet("mariadb", args) } else { e }
+    } else {
+        let to = if set.to.contains("=") && !set.to.contains("://") { "${set.to} connect_timeout=5" } else { set.to.clone() }
+        run_quiet("psql", ["-X", "-q", "-w", "-v", "ON_ERROR_STOP=1", "-d", to, "-f", path.clone()])
+    }
+    let _ = try std.sys.Fs.remove(path)
+    bad
+}
+
+fn open_book(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    let r = try db.exec("CREATE TABLE IF NOT EXISTS aprs_packets (t INTEGER, port TEXT, sent INTEGER, source TEXT, lat REAL, lon REAL, line TEXT); CREATE INDEX IF NOT EXISTS aprs_packets_t ON aprs_packets (t);")
+    if r is .Err(e) { bsqlite.Database.close(move db); fail e }
+    db
+}
+
+fn number_of(s: str) -> bsqlite.OwnedVal { if s == "NULL" { .Null } else { .Real(std.num.parse_f64(s) ?? 0.0) } }
+
+fn store(mut db: bsqlite.Database, rows: Vec<Row>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("BEGIN")?
+    for r in rows {
+        let (from, lat, lon) = facts(r)
+        let p: Vec<bsqlite.OwnedVal> = [.Int(r.at / SEC), bsqlite.OwnedVal.text(r.port), .Int(if r.sent { 1 } else { 0 }), bsqlite.OwnedVal.text(from),
+            number_of(lat), number_of(lon), bsqlite.OwnedVal.text(std.text.from_utf8_lossy(r.line))]
+        let done = try db.exec_params("INSERT INTO aprs_packets VALUES (?, ?, ?, ?, ?, ?, ?)", p.view_of())
+        if done is .Err(e) { let _ = try db.exec("ROLLBACK"); fail e }
+    }
+    let _ = db.exec("COMMIT")?
+}
+
+/// What was heard since `since`, oldest first.
+fn load(mut db: bsqlite.Database, since: i64) -> Vec<(i64, str)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [.Int(since)]
+    let got = db.query_params("SELECT t, line FROM aprs_packets WHERE t > ? AND sent = 0 ORDER BY t DESC LIMIT 20000", p.view_of())?
+    let out: Vec<(i64, str)> = []
+    let n = got.len()
+    for k in 0..n {
+        let row = got.rows[n - 1 - k]
+        let t = match row.vals[0] { .Int(v) => v, _ => 0 }
+        if row.vals[1] is .Text(x) { out.push((t, std.text.from_utf8_lossy(x))) }
+    }
+    out
+}
+
+/// Removes day files older than `days`; only files named like ours.
+fn tidy_logs(dir: str, days: u64, now: i64) needs { std.sys.Fs } {
+    if days == 0 { return }
+    let oldest = "${stamp(now - days.to_i64() * 86400 * SEC, "%Y-%m-%d")}.log"
+    let list: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) ?? []
+    for e in list {
+        let b = std.bytes.of_str(e.name)
+        let ours = b.len() == 14 && e.name.ends_with(".log") && b[4] == 45u8 && b[7] == 45u8 && b[0] == 50u8
+        if ours && e.name.cmp(oldest) == .Less { let _ = try std.sys.Fs.remove("${dir}/${e.name}") }
+    }
+}
+
+fn append(path: str, bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
+    let r = try std.sys.Fs.open(path, .Append)
+    let .Ok(fd) = move r else { return false }
+    let w = try std.sys.Fs.write_all(fd, bytes)
+    std.sys.Fs.close_quiet(move fd)
+    w.is_ok()
+}
+
+pub fn record_task(dir: str, jobs: std.sync.Channel<Rec>, out: std.sync.Channel<Event>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Native } {
+    let set = RecordSet { log: false, days: 0, kind: "no", to: "", restore: 0 }
+    let rows: Vec<Row> = []
+    let text: Vec<u8> = []
+    let text_day = ""
+    let kept = 0u64
+    let restored = false
+    let next = 0i64
+    let cleaned = 0i64
+    let quit = false
+    let last_word = ""
+    while !quit {
+        let fresh = false
+        match jobs.recv_timeout(500000000) {
+            .Ok(j) => match j {
+                .Use { set: s } => { set = s.clone(); fresh = true; next = 0; cleaned = 0; if set.kind == "no" { rows.clear() } }
+                .Line { at, port, sent, line } => {
+                    let r = Row { at: at, port: port.clone(), sent: sent, line: line.clone() }
+                    if set.log {
+                        let day = stamp(at, "%Y-%m-%d")
+                        if day != text_day && !text.is_empty() { let _ = append("${dir}/logs/${text_day}.log", text); text.clear() }
+                        text_day = day
+                        for c in log_line(r) { text.push(c) }
+                    }
+                    if set.kind != "no" { if rows.len() >= MAX_ROWS_WAITING { rows.drop_front(1000) }; rows.push(r) }
+                }
+                .Quit => quit = true
+            }
+            .Err(.Closed) => quit = true
+            .Err(.Timeout) => {}
+        }
+        let now = std.sys.Clock.wall().ns
+        if !quit && !fresh && now < next { continue }
+        next = now + 3 * SEC
+        let word = ""
+        if set.log || set.kind != "no" { let _ = try std.sys.Fs.make_dir_all("${dir}/logs") }
+        if !text.is_empty() {
+            if !append("${dir}/logs/${text_day}.log", text) { word = "cannot write to ${dir}/logs" }
+            text.clear()
+        }
+        let clean = now > cleaned + 3600 * SEC
+        if clean { cleaned = now; if set.log { tidy_logs("${dir}/logs", set.days, now) } }
+        let load_now = fresh && !restored && set.restore > 0
+        if set.kind == "sqlite" && (!rows.is_empty() || load_now || clean) {
+            match try open_book("${dir}/aprs.db") {
+                .Ok(open) => {
+                    let db = move open
+                    if load_now {
+                        restored = true
+                        let old = try load(mut db, now / SEC - set.restore.to_i64() * 3600)
+                        if move old is .Ok(list) { for x in list { let _ = out.send(Event.Old { at: x.0 * SEC, line: bytes_of(x.1) }) } }
+                    }
+                    if !rows.is_empty() {
+                        match try store(mut db, rows) {
+                            .Ok(_) => { kept += rows.len(); rows.clear() }
+                            .Err(e) => word = "database: ${e}"
+                        }
+                    }
+                    if clean && set.days > 0 {
+                        let p: Vec<bsqlite.OwnedVal> = [.Int(now / SEC - set.days.to_i64() * 86400)]
+                        let _ = try db.exec_params("DELETE FROM aprs_packets WHERE t < ?", p.view_of())
+                    }
+                    bsqlite.Database.close(move db)
+                }
+                .Err(e) => word = "database: ${e}"
+            }
+        } else if set.kind == "postgres" || set.kind == "mysql" {
+            if !rows.is_empty() {
+                let bad = send_server(dir, set, rows)
+                if bad.is_empty() { kept += rows.len(); rows.clear() } else { word = "database: ${bad}" }
+                // Starting a program each time is work: not too often, and less so when it fails.
+                next = now + (if bad.is_empty() { 10 } else { 30 }) * SEC
+            }
+        }
+        if word.is_empty() {
+            word = if set.kind != "no" { "${kept} packets stored" } else if set.log { "writing" } else { "off" }
+        }
+        if word != last_word { last_word = word.clone(); let _ = out.send(Event.Kept { text: word }) }
+    }
+}
+
+test "day files" {
+    let r = Row { at: 1798739872000000000, port: "KISS TNC", sent: false, line: [65u8, 62u8, 66u8, 58u8, 10u8, 120u8] }
+    let l = std.text.from_utf8_lossy(log_line(r))
+    assert l == "2026-12-31 17:57:52Z\tKISS TNC\trx\tA>B: x\n"
+    assert packet_of(l.trim()) == "A>B: x" && packet_of("A>B:x") == "A>B:x" && packet_of("") == ""
+}
+
+test "nothing from the air becomes SQL" {
+    let bad = "A>B:'); DROP TABLE aprs_packets; -- \\' é"
+    let line: Vec<u8> = []
+    for c in std.bytes.of_str(bad) { line.push(c) }
+    for my in [true, false] {
+        let s = server_sql([Row { at: 5000000000, port: "x'y", sent: true, line: line.clone() }], my)
+        assert !s.contains("DROP") && !s.contains("x'y") && s.contains("(5,")
+    }
+    let a = mysql_args("host=h user=u --evil dbname=d port=3306")
+    assert a.len() == 7 && a[6] == "--database=d" && a[3] == "--host=h"
+}

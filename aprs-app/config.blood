@@ -3,20 +3,20 @@ namespace aprs_app
 // Settings, kept as "name=value" lines in ~/.config/meghdoot.conf
 
 @derive(Copy, Eq)
-pub enum Proto { Internet, Kiss, Agwpe, Text, Gps, Weather }
+pub enum Proto { Internet, Kiss, Agwpe, Text, Kernel, Gps, Weather }
 
 pub fn Proto.title(p: Proto) -> str {
-    match p { .Internet => "APRS-IS (internet)", .Kiss => "KISS TNC", .Agwpe => "AGWPE", .Text => "Text-mode TNC", .Gps => "GPS", .Weather => "Weather station" }
+    match p { .Internet => "APRS-IS (internet)", .Kiss => "KISS TNC", .Agwpe => "AGWPE", .Text => "Text-mode TNC", .Kernel => "Linux AX.25", .Gps => "GPS", .Weather => "Weather station" }
 }
 fn Proto.word(p: Proto) -> str {
-    match p { .Internet => "internet", .Kiss => "kiss", .Agwpe => "agwpe", .Text => "text", .Gps => "gps", .Weather => "weather" }
+    match p { .Internet => "internet", .Kiss => "kiss", .Agwpe => "agwpe", .Text => "text", .Kernel => "ax25", .Gps => "gps", .Weather => "weather" }
 }
 fn proto_of(w: str) -> Option<Proto> {
-    for p in [Proto.Internet, Proto.Kiss, Proto.Agwpe, Proto.Text, Proto.Gps, Proto.Weather] { if p.word() == w { return .Some(p) } }
+    for p in [Proto.Internet, Proto.Kiss, Proto.Agwpe, Proto.Text, Proto.Kernel, Proto.Gps, Proto.Weather] { if p.word() == w { return .Some(p) } }
     .None
 }
 /// Whether packets go to and come from the air.
-pub fn Proto.radio(p: Proto) -> bool { p == .Kiss || p == .Agwpe || p == .Text }
+pub fn Proto.radio(p: Proto) -> bool { p == .Kiss || p == .Agwpe || p == .Text || p == .Kernel }
 
 /// How many interfaces there can be.
 pub const SLOTS: u64 = 8
@@ -29,7 +29,8 @@ pub struct Iface {
     host: str
     /// TCP port, or the speed of a serial port.
     port: str
-    /// Channel of a TNC with more than one radio.
+    /// Channel of a TNC with more than one radio. Make of a weather station. For a text-mode TNC
+    /// how its GPS is reached: "gps" by asking, "hsp" by switching the cable.
     chan: str
     /// The filter for the internet, the digipeater path for a radio.
     extra: str
@@ -39,7 +40,22 @@ pub struct Iface {
     on: bool
 }
 
-pub fn Iface.serial(f: Iface) -> bool { f.host.trim().starts_with("/") || is_com(f.host) }
+/// The makes of weather station.
+pub const MAKES: [(str, str); 6] = [("0", "Peet Bros Ultimeter"), ("davis", "Davis Vantage, 0.01 inch rain"), ("davis-mm", "Davis Vantage, 0.2 mm rain"),
+    ("wx200", "WX-200 / WM-918"), ("ecowitt", "Ecowitt / Fine Offset gateway"), ("file", "WXNOW.TXT file")]
+pub fn make_title(kind: str) -> str {
+    for m in MAKES { if m.0 == kind { return m.1.clone() } }
+    MAKES[0].1.clone()
+}
+/// The one after `kind`, round and round.
+pub fn next_make(kind: str) -> str {
+    for i in 0..MAKES.len() { if MAKES[i].0 == kind { return MAKES[(i + 1) % MAKES.len()].0.clone() } }
+    MAKES[1].0.clone()
+}
+
+/// Neither a network address nor a serial port.
+pub fn Iface.local(f: Iface) -> bool { f.proto == .Kernel || f.proto == .Weather && f.chan == "file" }
+pub fn Iface.serial(f: Iface) -> bool { !f.local() && (f.host.trim().starts_with("/") || is_com(f.host)) }
 
 pub fn Iface.new(slot: u64, p: Proto) -> Iface {
     let (host, port, extra) = match p {
@@ -47,11 +63,35 @@ pub fn Iface.new(slot: u64, p: Proto) -> Iface {
         .Kiss => ("localhost", "8001", "WIDE1-1,WIDE2-1")
         .Agwpe => ("localhost", "8000", "WIDE1-1,WIDE2-1")
         .Text => ("", "9600", "WIDE1-1,WIDE2-1")
+        .Kernel => ("ax0", "", "WIDE1-1,WIDE2-1")
         .Gps => ("localhost", "2947", "")
         .Weather => ("", "2400", "")
     }
     Iface { slot: slot, proto: p, host: host, port: port, chan: "0", extra: extra, send: false, on: true }
 }
+
+/// An object of ours on the map.
+pub struct Obj {
+    name: str
+    lat: str
+    lon: str
+    symbol: str
+    comment: str
+    /// Minutes between sendings.
+    every: str
+    on: bool
+    /// Not saved: when it goes out next, and how often its removal still has to be sent.
+    at: u64
+    last: u64
+    drop: bool
+}
+pub fn Obj.new(lat: str, lon: str) -> Obj {
+    Obj { name: "", lat: lat.clone(), lon: lon.clone(), symbol: "/-", comment: "", every: "30", on: false, at: 0, last: 0, drop: false }
+}
+pub fn Obj.place(o: Obj) -> Option<(f64, f64)> { spot(o.lat, o.lon) }
+/// Not less than 10 minutes: a radio channel is shared.
+pub fn Obj.gap(o: Obj) -> u64 { minutes(o.every) }
+fn minutes(t: str) -> u64 { std.f64.clamp(number(t) ?? 30.0, 10.0, 1440.0).to_u64() }
 
 pub struct Settings {
     call: str
@@ -79,12 +119,30 @@ pub struct Settings {
     gate_air: bool
     /// Street map from the internet when zoomed in.
     streets: bool
+    /// Send our position every so many minutes while not moving.
+    rest: bool
+    rest_every: str
+    /// Digipeater: "no", "own", "fill" or "wide".
+    digi: str
+    log: bool
+    /// Days to keep log files and the built-in database; 0 for ever.
+    log_days: str
+    /// "no", "sqlite", "postgres" or "mysql", and how to reach the last two.
+    db_kind: str
+    db_to: str
+    /// Hours of stations to load at the start.
+    restore: str
+    alerts: bool
+    alert_url: str
+    alert_words: str
+    objects: Vec<Obj>
     ifaces: Vec<Iface>
 }
 
 pub fn Settings.default() -> Settings {
     Settings { call: "", lat: "", lon: "", symbol: "/-", comment: "Meghdoot",
-        operator: "", town: "", radio: "", antenna: "", watts: "", height: "", gain: "", beam: "", tell: false, track: false, air_every: "30", gate_net: false, gate_air: false, streets: true, ifaces: [Iface.new(0, .Internet)] }
+        operator: "", town: "", radio: "", antenna: "", watts: "", height: "", gain: "", beam: "", tell: false, track: false, air_every: "30", gate_net: false, gate_air: false, streets: true,
+        rest: false, log: false, alerts: false, rest_every: "30", digi: "no", log_days: "90", db_kind: "no", db_to: "", restore: "24", alert_url: "https://sachet.ndma.gov.in/cap_public_website/rss/rss_india.xml", alert_words: "", objects: [], ifaces: [Iface.new(0, .Internet)] }
 }
 
 pub fn Settings.parse(text: str) -> Settings {
@@ -106,6 +164,23 @@ pub fn Settings.parse(text: str) -> Settings {
         else if k == "height" { s.height = v }
         else if k == "gain" { s.gain = v }
         else if k == "beam" { s.beam = v }
+        else if k == "rest_every" { s.rest_every = v }
+        else if k == "digi" { s.digi = v }
+        else if k == "log_days" { s.log_days = v }
+        else if k == "db_kind" { s.db_kind = v }
+        else if k == "db_to" { s.db_to = v }
+        else if k == "restore" { s.restore = v }
+        else if k == "alert_url" { s.alert_url = v }
+        else if k == "alert_words" { s.alert_words = v }
+        else if k == "rest" { s.rest = v == "yes" }
+        else if k == "log" { s.log = v == "yes" }
+        else if k == "alerts" { s.alerts = v == "yes" }
+        else if k == "object" && s.objects.len() < 50 {
+            let part: Vec<str> = []
+            for x in v.split("|") { part.push(x.clone()) }
+            if part.len() != 7 { continue }
+            s.objects.push(Obj { name: part[0].clone(), lat: part[1].clone(), lon: part[2].clone(), symbol: part[3].clone(), every: part[4].clone(), on: part[5] == "yes", comment: part[6].clone(), at: 0, last: 0, drop: false })
+        }
         else if k == "track" { s.track = v == "yes" }
         else if k == "air_every" { s.air_every = v }
         else if k == "tell" { s.tell = v == "yes" }
@@ -133,6 +208,11 @@ fn plain(v: str) -> str { v.trim().replace("|", "") }
 
 pub fn Settings.to_text(s: Settings) -> str {
     let out = "call=${s.call}\nlat=${s.lat}\nlon=${s.lon}\nsymbol=${s.symbol}\ncomment=${s.comment}\noperator=${s.operator}\ntown=${s.town}\nradio=${s.radio}\nantenna=${s.antenna}\nwatts=${s.watts}\nheight=${s.height}\ngain=${s.gain}\nbeam=${s.beam}\ntell=${yes(s.tell)}\ntrack=${yes(s.track)}\nair_every=${s.air_every}\ngate_net=${yes(s.gate_net)}\ngate_air=${yes(s.gate_air)}\nstreets=${yes(s.streets)}\n"
+    out.push("rest_every=${s.rest_every}\ndigi=${s.digi}\nlog_days=${s.log_days}\ndb_kind=${s.db_kind}\ndb_to=${s.db_to}\nrestore=${s.restore}\nalert_url=${s.alert_url}\nalert_words=${s.alert_words}\nrest=${yes(s.rest)}\nlog=${yes(s.log)}\nalerts=${yes(s.alerts)}\n")
+    for o in s.objects {
+        if o.drop { continue }
+        out.push("object=${plain(o.name)}|${plain(o.lat)}|${plain(o.lon)}|${if o.symbol.contains("|") { "/-" } else { o.symbol.clone() }}|${plain(o.every)}|${yes(o.on)}|${plain(o.comment)}\n")
+    }
     for f in s.ifaces {
         out.push("iface=${f.proto.word()}|${plain(f.host)}|${plain(f.port)}|${plain(f.chan)}|${yes(f.send)}|${yes(f.on)}|${plain(f.extra)}\n")
     }
@@ -179,10 +259,14 @@ pub fn Settings.remark(s: Settings) -> str {
 
 /// Our position, when both numbers are filled in and sensible.
 pub fn Settings.home(s: Settings) -> Option<(f64, f64)> {
-    if s.lat.is_empty() || s.lon.is_empty() { return .None }
-    let lat = std.num.parse_f64(s.lat) ?? 999.0
-    let lon = std.num.parse_f64(s.lon) ?? 999.0
-    if lat.abs() > 90.0 || lon.abs() > 180.0 { return .None }
+    spot(s.lat, s.lon)
+}
+
+fn spot(la: str, lo: str) -> Option<(f64, f64)> {
+    if la.trim().is_empty() || lo.trim().is_empty() { return .None }
+    let lat = std.num.parse_f64(la.trim()) ?? 999.0
+    let lon = std.num.parse_f64(lo.trim()) ?? 999.0
+    if !(lat.abs() <= 90.0) || lon.abs() > 180.0 { return .None }
     .Some((lat, lon))
 }
 
@@ -194,6 +278,21 @@ test "settings survive saving" {
     assert t.ifaces.len() == 2 && t.ifaces[1].proto == .Kiss && t.ifaces[1].serial() && t.ifaces[1].send && !t.ifaces[1].on
     assert !t.ifaces[0].send && t.ifaces[1].extra == "WIDE1-1,WIDE2-1"
     assert Settings.default().home() is .None
+}
+
+test "objects and new settings survive saving" {
+    let s = Settings { digi: "fill", rest: true, db_kind: "postgres", db_to: "host=a dbname=b", ..Settings.default() }
+    s.objects.push(Obj { name: "Net", symbol: "/r", comment: "145.5", on: true, ..Obj.new("28.5", "77.2") })
+    s.objects.push(Obj { name: "Gone", drop: true, ..Obj.new("1", "2") })
+    s.ifaces.push(Iface { chan: "davis", ..Iface.new(1, .Weather) })
+    s.ifaces.push(Iface.new(2, .Kernel))
+    let t = Settings.parse(s.to_text())
+    assert t.digi == "fill" && t.rest && !t.log && t.db_kind == "postgres" && t.db_to == "host=a dbname=b" && t.alert_url.starts_with("https://")
+    assert t.objects.len() == 1 && t.objects[0].on && t.objects[0].symbol == "/r" && t.objects[0].place() is .Some(_) && t.objects[0].gap() == 30
+    assert t.ifaces[1].chan == "davis" && t.ifaces[2].proto == .Kernel && t.ifaces[2].host == "ax0" && !t.ifaces[2].serial()
+    let k = "0"
+    for _ in 0..6u64 { k = next_make(k) }
+    assert k == "0" && next_make("?") == "davis"
 }
 
 test "station details" {

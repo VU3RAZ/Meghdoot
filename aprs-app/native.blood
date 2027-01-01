@@ -1,12 +1,16 @@
 namespace aprs_app
 
-/// See native/host.c. Only used on Windows.
+/// See native/host.c. The `com` calls are COM ports on Windows and AX.25 interfaces on Linux.
 pub shareable extern service Native {
     fn com_open(name: [u8], baud: u32) -> u64 = "mg_com_open"
     fn com_read(h: u64, mut buf: [u8]) -> i64 = "mg_com_read"
     fn com_write(h: u64, bytes: [u8]) -> i32 = "mg_com_write"
     fn com_close(h: u64) -> () = "mg_com_close"
+    /// Why com_open failed, when it is known.
+    fn com_why(mut buf: [u8]) -> u64 = "mg_com_why"
     fn com_list(mut buf: [u8]) -> u64 = "mg_com_list"
+    /// A Windows COM port, or the number of an open file on Linux.
+    fn dtr(h: u64, on: i32) -> () = "mg_dtr"
     fn run(line: [u8]) -> i32 = "mg_run"
     fn app_dir(mut buf: [u8]) -> u64 = "mg_app_dir"
 }
@@ -22,6 +26,15 @@ pub fn app_dir() -> str needs { Native } {
     let n = {
         let into: [u8] = std.buf.slice_mut<u8>(mut part, 0, 4096)
         Native.app_dir(mut into)
+    }
+    text_of(part, n)
+}
+
+pub fn why_not() -> str needs { Native } {
+    let part = std.buf.filled<u8>(256, 0u8)
+    let n = {
+        let into: [u8] = std.buf.slice_mut<u8>(mut part, 0, 256)
+        Native.com_why(mut into)
     }
     text_of(part, n)
 }

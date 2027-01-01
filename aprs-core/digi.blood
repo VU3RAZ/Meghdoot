@@ -1,0 +1,87 @@
+namespace aprs_core
+
+// Digipeater: repeats packets heard by radio, the "new n-N" way.
+
+@derive(Copy, Eq)
+pub enum DigiMode {
+    /// Only packets that name our callsign.
+    Own
+    /// Also WIDE1-1: helps weak stations reach the next real digipeater.
+    FillIn
+    /// Also WIDE1-1 up to WIDE3-3. For high places only.
+    Wide
+}
+
+pub struct Digi { seen: Vec<Seen>, pub repeated: u64 }
+pub fn Digi.new() -> Digi { Digi { seen: [], repeated: 0 } }
+
+/// "WIDEn-N" as (n, N).
+priv fn wide(hop: str) -> Option<(u64, u64)> {
+    let h = std.bytes.of_str(hop)
+    if h.len() != 7 || cut(h, 0, 4) != "WIDE" || h[5] != 45u8 || !is_digit(h[4]) || !is_digit(h[6]) { return .None }
+    .Some(((h[4] - 48u8).to_u64(), (h[6] - 48u8).to_u64()))
+}
+
+/// The packet as we have to send it, or None when it is not for us to repeat.
+pub fn Digi.take(mut d: Digi, line: [u8], me: str, mode: DigiMode, now: u64) -> Option<Vec<u8>> {
+    let colon = find(line, 0, 58u8)
+    let gt = find(line, 0, 62u8)
+    if gt == 0 || gt >= colon || colon + 1 >= line.len() || std.text.eq_ignore_ascii_case(cut(line, 0, gt), me) { return .None }
+    let part: Vec<str> = []
+    for p in cut(line, gt + 1, colon).split(",") { part.push(p.clone()) }
+    // part[0] is the destination; hops up to the last star have been used.
+    let next = 1u64
+    for i in 1..part.len() { if part[i].ends_with("*") { next = i + 1 } }
+    if next >= part.len() || part.len() > 9 { return .None }
+    // Been here before.
+    for i in 1..next { if std.text.eq_ignore_ascii_case(part[i].replace("*", ""), me) { return .None } }
+    let hop = std.text.ascii_upper_str(part[next])
+    let put: Vec<str> = []
+    if hop == std.text.ascii_upper_str(me) || mode != .Own && hop == "WIDE1-1" { put.push("${me}*") }
+    else if mode == .Wide {
+        let .Some((n, left)) = wide(hop) else { return .None }
+        if n == 0 || n > 3 || left == 0 || left > n { return .None }
+        put.push("${me}*")
+        if left > 1 {
+            if part.len() >= 9 { return .None }
+            put.push("WIDE${n}-${left - 1}")
+        }
+    } else { return .None }
+    if !is_new(mut d.seen, line, now) { return .None }
+    let head = "${cut(line, 0, gt)}>${part[0]}"
+    for i in 1..part.len() {
+        if i == next { for p in put { head.push(",${p}") } } else { head.push(",${part[i].replace("*", "")}") }
+    }
+    let out: Vec<u8> = []
+    for c in std.bytes.of_str(head) { out.push(c) }
+    for c in line[colon..] { out.push(c) }
+    d.repeated += 1
+    .Some(out)
+}
+
+priv fn run(s: str, m: DigiMode) -> str {
+    let d = Digi.new()
+    text(d.take(b(s), "VU3RAZ-1", m, 1))
+}
+
+test "digipeating" {
+    assert run("A>B,WIDE1-1,WIDE2-1:x", .FillIn) == "A>B,VU3RAZ-1*,WIDE2-1:x"
+    assert run("A>B,WIDE1-1,WIDE2-1:x", .Own) == "none"
+    assert run("A>B,WIDE2-2:x", .FillIn) == "none"
+    assert run("A>B,WIDE2-2:x", .Wide) == "A>B,VU3RAZ-1*,WIDE2-1:x"
+    assert run("A>B,C-1*,WIDE2-1:x", .Wide) == "A>B,C-1,VU3RAZ-1*:x"
+    assert run("A>B,C-1,WIDE1*,WIDE2-1:x", .Wide) == "A>B,C-1,WIDE1,VU3RAZ-1*:x"
+    assert run("A>B,VU3RAZ-1,WIDE2-1:x", .Own) == "A>B,VU3RAZ-1*,WIDE2-1:x"
+    // Nothing left to do, ours already, our own packet, or a path that asks for too much.
+    for s in ["A>B:x", "A>B,WIDE1-1*:x", "A>B,VU3RAZ-1*,WIDE2-1:x", "VU3RAZ-1>B,WIDE1-1:x", "A>B,WIDE7-7:x", "A>B,WIDE2-3:x", "A>B,WIDE2-0:x",
+        "A>B,WIDE:x", "A>B,,:x", "A>B,WIDE1-1:", "", ">", ":", "A>B,C,D,E,F,G,H,I,WIDE2-2:x"] { assert run(s, .Wide) == "none" }
+}
+
+test "a packet is repeated once in 30 seconds" {
+    let d = Digi.new()
+    assert d.take(b("A>B,WIDE1-1:x"), "ME", .FillIn, 1) is .Some(_)
+    assert d.take(b("A>B,Q*,WIDE1-1:x"), "ME", .FillIn, 2).is_none()
+    assert d.take(b("A>B,WIDE1-1:y"), "ME", .FillIn, 3) is .Some(_)
+    assert d.take(b("A>B,WIDE1-1:x"), "ME", .FillIn, 31000000000) is .Some(_)
+    assert d.repeated == 3
+}

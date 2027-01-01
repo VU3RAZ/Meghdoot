@@ -1,6 +1,6 @@
 Package {
     name: "aprs_app"
-    version: "1.1.0"
+    version: "1.2.0"
     entry: "aprs_app.main"
     // Serial ports are opened with calls the standard library keeps in std.os.Libc, which counts as foreign code.
     // native/host.c has the COM ports and other things for Windows.
@@ -10,6 +10,6 @@ Package {
         windows: Link { libs: ["user32"], ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
     } }
     windows: Windows { icon: "native/meghdoot.ico", product: "Meghdoot", description: "Meghdoot APRS client and iGate", company: "VU3RAZ", copyright: "GPL version 2" }
-    caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio]
-    deps: [Dep { name: "aprs_core" }, Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }, Dep { name: "ui.tokens", source: .Blood }, Dep { name: "image", source: .Blood }]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [Dep { name: "aprs_core" }, Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }, Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }, Dep { name: "ui.tokens", source: .Blood }, Dep { name: "image", source: .Blood }]
 }

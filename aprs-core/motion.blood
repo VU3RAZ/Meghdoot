@@ -55,7 +55,6 @@ priv fn metres(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
 pub fn Motion.feed(mut m: Motion, lat: f64, lon: f64, kmh: f64, course: f64, hdop: f64, now: u64) -> Due {
     let gap = if m.fed == 0 || now < m.fed { 0 } else { now - m.fed }
     m.fed = now
-    if gap > 5 * SEC { m.fast = 0 }
     if gap > 60 * SEC { m.moving = false; m.rested = false }
     m.kmh = kmh
     m.course = course
@@ -72,7 +71,8 @@ pub fn Motion.feed(mut m: Motion, lat: f64, lon: f64, kmh: f64, course: f64, hdo
             }
             return .No
         }
-        m.fast += 1
+        // A GPS asked through a TNC answers only every ten seconds or so; three such answers do.
+        m.fast += if gap > 3 * SEC { 2 } else { 1 }
         if m.fast < STEADY || far < std.f64.clamp(AWAY * hdop / 1.5, AWAY, 150.0) { return .No }
         m.moving = true
         m.slow_at = 0
@@ -157,4 +157,13 @@ test "course and speed text" {
     assert course_speed(0.0, 0.0, .Some(638.0)) == "360/000/A=002093"
     assert course_speed(359.9, 5000.0, .Some(-3.0)) == "360/999"
     assert report_every(5.0) == 30 && report_every(20.0) == 10 && report_every(50.0) == 5 && report_every(90.0) == 1
+}
+
+test "a GPS that is asked every ten seconds" {
+    let m = Motion.new()
+    let n = 0u64
+    for t in 1..13u64 { if !(m.feed(28.6, 77.2, 0.5, 0.0, 1.0, t * 10 * SEC) is .No) { n += 1 } }
+    assert n == 0
+    for t in 13..31u64 { if !(m.feed(28.6 + (t - 12).to_f64() * 0.0015, 77.2, 60.0, 0.0, 1.0, t * 10 * SEC) is .No) { n += 1 } }
+    assert m.moving && n == 16
 }

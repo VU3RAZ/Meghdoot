@@ -1,0 +1,293 @@
+namespace aprs_core
+
+// Weather stations other than the Ultimeter: Davis Vantage, WX-200 / WM-918, and the Ecowitt or
+// Fine Offset gateways. Each reading may be missing.
+
+pub struct Wx {
+    pub dir: Option<f64>
+    /// Miles per hour.
+    pub wind: Option<f64>
+    pub gust: Option<f64>
+    /// Degrees Fahrenheit.
+    pub temp: Option<f64>
+    /// Hundredths of an inch: last hour, last 24 hours, since midnight.
+    pub rain_1h: Option<f64>
+    pub rain_24h: Option<f64>
+    pub rain_day: Option<f64>
+    pub hum: Option<f64>
+    /// Millibars.
+    pub baro: Option<f64>
+}
+
+pub fn Wx.new() -> Wx {
+    Wx { dir: .None, wind: .None, gust: .None, temp: .None, rain_1h: .None, rain_24h: .None, rain_day: .None, hum: .None, baro: .None }
+}
+
+priv fn three(key: str, v: Option<f64>, top: f64) -> str {
+    match v { .Some(x) => if x >= 0.0 && x <= top { "${key}${pad(x.round().to_u64(), 3)}" } else { "${key}..." }, .None => "${key}..." }
+}
+
+/// As the weather part of an APRS position. Empty when there is no reading at all.
+pub fn Wx.text(w: Wx) -> str {
+    if w.dir is .None && w.wind is .None && w.temp is .None && w.hum is .None && w.baro is .None { return "" }
+    let out = three("", w.dir, 360.0)
+    out.push(three("/", w.wind, 300.0))
+    out.push(three("g", w.gust, 300.0))
+    out.push(match w.temp {
+        .Some(t) => { let r = t.round(); if r < -99.0 || r > 200.0 { "t..." } else if r < 0.0 { "t-${pad((-r).to_u64(), 2)}" } else { "t${pad(r.to_u64(), 3)}" } }
+        .None => "t..."
+    })
+    if w.rain_1h is .Some(v) { if v >= 0.0 && v < 1000.0 { out.push("r${pad(v.round().to_u64() % 1000, 3)}") } }
+    if w.rain_24h is .Some(v) { if v >= 0.0 && v < 999.0 { out.push("p${pad(v.round().to_u64(), 3)}") } }
+    if w.rain_day is .Some(v) { if v >= 0.0 && v < 999.0 { out.push("P${pad(v.round().to_u64(), 3)}") } }
+    if w.hum is .Some(v) { if v >= 0.5 && v <= 100.0 { out.push("h${pad(v.round().to_u64() % 100, 2)}") } }
+    if w.baro is .Some(v) { if v > 500.0 && v < 1200.0 { out.push("b${pad((v * 10.0).round().to_u64(), 5)}") } }
+    out
+}
+
+/// What must be remembered between readings: gusts of ten minutes, rain of a day.
+pub struct WxMemory { gusts: Vec<(u64, f64)>, rains: Vec<(u64, f64)> }
+pub fn WxMemory.new() -> WxMemory { WxMemory { gusts: [], rains: [] } }
+
+/// Strongest wind of the last ten minutes.
+priv fn WxMemory.gust(mut m: WxMemory, wind: f64, now: u64) -> f64 {
+    let old = 0u64
+    while old < m.gusts.len() && now > m.gusts[old].0 + 600000000000 { old += 1 }
+    if old > 0 { m.gusts.drop_front(old) }
+    if m.gusts.len() < 2000 { m.gusts.push((now, wind)) }
+    let top = wind
+    for g in m.gusts { if g.1 > top { top = g.1 } }
+    top
+}
+
+/// Rain of the last hour and the last 24 hours, from a counter that only goes up.
+priv fn WxMemory.rain(mut m: WxMemory, total: f64, now: u64) -> (f64, f64) {
+    // A counter that went back was reset.
+    if !m.rains.is_empty() { if total < m.rains[m.rains.len() - 1].1 { m.rains.clear() } }
+    if m.rains.is_empty() || total > m.rains[m.rains.len() - 1].1 { m.rains.push((now, total)) }
+    // Keep one entry from before the 24 hours: it says where the counter stood.
+    while m.rains.len() > 1 && now > m.rains[1].0 + 24 * HOUR_NS { m.rains.drop_front(1) }
+    let hour = m.rains[0].1
+    let day = m.rains[0].1
+    for r in m.rains { if now > r.0 + HOUR_NS { hour = r.1 } }
+    (total - hour, total - day)
+}
+
+// ---- Davis Vantage Pro, Pro2 and Vue ----
+
+priv fn crc_ccitt(b: [u8]) -> u64 {
+    let crc = 0u64
+    for c in b {
+        crc = crc ^ (c.to_u64() << 8)
+        for _ in 0..8u64 { crc = if crc & 0x8000 != 0 { ((crc << 1) ^ 0x1021) & 0xFFFF } else { (crc << 1) & 0xFFFF } }
+    }
+    crc
+}
+
+pub enum Taken { More, Skip { used: u64 }, Reading { used: u64, wx: Wx } }
+
+/// Two bytes, low one first.
+priv fn le16(p: [u8], i: u64) -> u64 { p[i].to_u64() | (p[i + 1].to_u64() << 8) }
+
+/// Looks for a LOOP packet: 99 bytes from "LOO" to a CRC. `click` is the rain of one tip in
+/// hundredths of an inch.
+pub fn davis_take(b: [u8], click: f64, mut m: WxMemory, now: u64) -> Taken {
+    let i = 0u64
+    while i + 3 <= b.len() && !(b[i] == 76u8 && b[i + 1] == 79u8 && b[i + 2] == 79u8) { i += 1 }
+    if i + 3 > b.len() { return if b.len() > 200 { .Skip { used: b.len() - 2 } } else { .More } }
+    if b.len() < i + 99 { return .More }
+    let p = b[i..i + 99]
+    // Packet type 1 (LOOP2) has another layout.
+    if crc_ccitt(p) != 0 || p[4] != 0u8 { return .Skip { used: i + 3 } }
+    let w = Wx.new()
+    let baro = le16(p, 7)
+    if baro > 15000 && baro < 40000 { w.baro = .Some(baro.to_f64() * 0.0338639) }
+    let t = le16(p, 12)
+    if t != 32767 { w.temp = .Some((if t > 32767 { t.to_f64() - 65536.0 } else { t.to_f64() }) / 10.0) }
+    if p[14] != 255u8 {
+        let v = p[14].to_u64().to_f64()
+        w.wind = .Some(if p[15] != 255u8 { p[15].to_u64().to_f64() } else { v })
+        w.gust = .Some(m.gust(v, now))
+        let d = le16(p, 16)
+        if d >= 1 && d <= 360 { w.dir = .Some(d.to_f64()) }
+    }
+    if p[33] <= 100u8 { w.hum = .Some(p[33].to_u64().to_f64()) }
+    let day = le16(p, 50)
+    if day != 65535 { w.rain_day = .Some(day.to_f64() * click) }
+    .Reading { used: i + 99, wx: w }
+}
+
+// ---- Radio Shack WX-200, Oregon Scientific WM-918 ----
+
+priv fn bcd(c: u8) -> f64 { ((c >> 4).to_u64() * 10 + (c & 15u8).to_u64()).to_f64() }
+
+priv fn low(b: [u8], i: u64) -> f64 { (b[i] & 15u8).to_u64().to_f64() }
+
+/// Takes one group; readings gather in `w`, since each group has only some of them.
+pub fn wx200_take(b: [u8], mut w: Wx, mut m: WxMemory, now: u64) -> Taken {
+    if b.is_empty() { return .More }
+    let n = match b[0] { 0x8Fu8 => 35u64, 0x9Fu8 => 34, 0xAFu8 => 31, 0xBFu8 => 14, 0xCFu8 => 27, _ => 0 }
+    if n == 0 { return .Skip { used: 1 } }
+    if b.len() < n { return .More }
+    let sum = 0u64
+    for c in b[0..n - 1] { sum += c.to_u64() }
+    if (sum & 255).to_u8() != b[n - 1] { return .Skip { used: 1 } }
+    match b[0] {
+        0x8Fu8 => w.hum = .Some(bcd(b[20]))
+        0x9Fu8 => {
+            let c = (b[17] & 7u8).to_u64().to_f64() * 10.0 + bcd(b[16]) / 10.0
+            w.temp = .Some((if b[17] & 8u8 != 0u8 { -c } else { c }) * 1.8 + 32.0)
+        }
+        // Reduced to sea level.
+        0xAFu8 => w.baro = .Some(low(b, 5) * 1000.0 + bcd(b[4]) * 10.0 + bcd(b[3]) / 10.0)
+        0xBFu8 => {
+            let (hour, day) = m.rain((bcd(b[6]) * 100.0 + bcd(b[5])) * 3.937008, now)
+            w.rain_1h = .Some(hour)
+            w.rain_24h = .Some(day)
+        }
+        _ => {
+            w.wind = .Some((low(b, 5) * 10.0 + bcd(b[4]) / 10.0) * 2.236936)
+            w.gust = .Some(m.gust((low(b, 2) * 10.0 + bcd(b[1]) / 10.0) * 2.236936, now))
+            w.dir = .Some(bcd(b[3]) * 10.0 + (b[2] >> 4).to_u64().to_f64())
+        }
+    }
+    .Reading { used: n, wx: w.clone() }
+}
+
+// ---- Ecowitt / Fine Offset gateway, TCP port 45000 ----
+
+/// Asks for the live data.
+pub fn ecowitt_ask() -> Vec<u8> { [0xFFu8, 0xFFu8, 0x27u8, 0x03u8, 0x2Au8] }
+
+pub fn ecowitt_take(b: [u8]) -> Taken {
+    if b.len() < 5 { return .More }
+    if b[0] != 0xFFu8 || b[1] != 0xFFu8 { return .Skip { used: 1 } }
+    if b[2] != 0x27u8 { return .Skip { used: 2 } }
+    // The length counts from the command to the checksum.
+    let n = (b[3].to_u64() << 8) | b[4].to_u64()
+    if n < 4 || n > 2000 { return .Skip { used: 2 } }
+    if b.len() < n + 2 { return .More }
+    let sum = 0u64
+    for c in b[2..n + 1] { sum += c.to_u64() }
+    if (sum & 255).to_u8() != b[n + 1] { return .Skip { used: 2 } }
+    let w = Wx.new()
+    let end = n + 1
+    let i = 5u64
+    while i < end {
+        let size = match b[i] {
+            0x01u8 | 0x02u8 | 0x03u8 | 0x04u8 | 0x05u8 | 0x08u8 | 0x09u8 | 0x0Au8 | 0x0Bu8 | 0x0Cu8 | 0x0Du8 | 0x0Eu8 | 0x0Fu8 | 0x10u8 | 0x11u8 | 0x16u8 | 0x19u8 => 2u64
+            0x06u8 | 0x07u8 | 0x17u8 => 1
+            0x12u8 | 0x13u8 | 0x14u8 | 0x15u8 => 4
+            0x18u8 => 6
+            // Extra sensors follow the main ones; their sizes do not matter here.
+            _ => 0
+        }
+        if size == 0 || i + size >= end { break }
+        let v = if size == 1 { b[i + 1].to_u64() } else { (b[i + 1].to_u64() << 8) | b[i + 2].to_u64() }
+        let x = v.to_f64()
+        let known = v != 0xFFFF && !(size == 1 && v == 0xFF)
+        if known {
+            match b[i] {
+                0x02u8 => w.temp = .Some((if v > 32767 { x - 65536.0 } else { x }) / 10.0 * 1.8 + 32.0)
+                0x07u8 => w.hum = .Some(x)
+                0x09u8 => w.baro = .Some(x / 10.0)
+                0x0Au8 => w.dir = .Some(x)
+                0x0Bu8 => w.wind = .Some(x * 0.2236936)
+                0x0Cu8 => w.gust = .Some(x * 0.2236936)
+                // 0x0F was once hourly rain; newer gateways use it for a correction factor.
+                0x10u8 => w.rain_day = .Some(x * 0.3937008)
+                _ => {}
+            }
+        }
+        i += size + 1
+    }
+    .Reading { used: n + 2, wx: w }
+}
+
+/// The second line of a WXNOW.TXT file, as Cumulus, WeeWX, Weather Display and others write it.
+pub fn wxnow_text(file: str) -> Option<str> {
+    for l in file.lines() { if weather_text(std.bytes.of_str(l.trim())) is .Some(w) { return .Some(w) } }
+    .None
+}
+
+test "davis loop packet" {
+    let p: Vec<u8> = []
+    for _ in 0..97u64 { p.push(0u8) }
+    let put: Vec<(u64, u8)> = [(0u64, 76u8), (1, 79u8), (2, 79u8), (7, 0xF0u8), (8, 0x74u8), (12, 0xEEu8), (13, 0x02u8), (14, 12u8), (15, 7u8), (16, 0x0Eu8), (17, 1u8), (33, 45u8), (50, 25u8), (95, 10u8), (96, 13u8)]
+    for x in put { p[x.0] = x.1 }
+    let c = crc_ccitt(p)
+    p.push((c >> 8).to_u8())
+    p.push((c & 255).to_u8())
+    let m = WxMemory.new()
+    let all: Vec<u8> = [10u8, 13u8, 6u8]
+    for x in p { all.push(x) }
+    let .Reading { used, wx } = davis_take(all, 1.0, mut m, 1) else { assert false; return }
+    // 29.936 inHg, 75.0 F, 12 mph with 7 on average, 270 degrees, 45 %, 0.25 in.
+    assert used == 102 && wx.text() == "270/007g012t075P025h45b10137"
+    assert davis_take(all[0..90], 1.0, mut m, 1) is .More
+    all[20] = 9u8
+    assert davis_take(all, 1.0, mut m, 1) is .Skip { .. }
+    // The value every CRC-CCITT (XMODEM) must give.
+    assert crc_ccitt(b("123456789")) == 0x31C3
+}
+
+priv fn group(put: Vec<(u64, u8)>, n: u64) -> Vec<u8> {
+    let g: Vec<u8> = []
+    for _ in 0..n - 1 { g.push(0u8) }
+    for x in put { g[x.0] = x.1 }
+    let s = 0u64
+    for c in g { s += c.to_u64() }
+    g.push((s & 255).to_u8())
+    g
+}
+
+test "wx-200 groups" {
+    let (w, m) = (Wx.new(), WxMemory.new())
+    // -5.3 C, 81 %, 1013.2 mb, gust 10.5 and average 4.0 m/s from 225 degrees
+    for g in [group([(0u64, 0x9Fu8), (16, 0x53u8), (17, 0x08u8)], 34), group([(0u64, 0x8Fu8), (20, 0x81u8)], 35), group([(0u64, 0xAFu8), (3, 0x32u8), (4, 0x01u8), (5, 0x01u8)], 31),
+        group([(0u64, 0xCFu8), (1, 0x05u8), (2, 0x51u8), (3, 0x22u8), (4, 0x40u8)], 27)] {
+        assert wx200_take(g, mut w, mut m, 5) is .Reading { .. }
+    }
+    assert w.text() == "225/009g023t022h81b10132"
+    // 100 mm on the counter, then 10 mm more, seen after half an hour and after two hours.
+    let r1 = group([(0u64, 0xBFu8), (6, 0x01u8)], 14)
+    let r2 = group([(0u64, 0xBFu8), (5, 0x10u8), (6, 0x01u8)], 14)
+    let _ = wx200_take(r1, mut w, mut m, 5)
+    let _ = wx200_take(r2, mut w, mut m, 1000000000000)
+    let _ = wx200_take(r2, mut w, mut m, 1800000000000)
+    assert w.text().contains("r039p039")
+    let _ = wx200_take(r2, mut w, mut m, 7200000000000)
+    assert w.text().contains("r000p039")
+    r1[3] = 7u8
+    assert wx200_take(r1, mut w, mut m, 5) is .Skip { .. }
+}
+
+test "ecowitt live data" {
+    let d: Vec<u8> = [0xFFu8, 0xFFu8, 0x27u8, 0u8, 0u8, 0x01u8, 0u8, 0xE6u8, 0x06u8, 50u8, 0x08u8, 0x27u8, 0x10u8, 0x09u8, 0x27u8, 0x94u8, 0x02u8, 0xFFu8, 0xCEu8, 0x07u8, 77u8,
+        0x0Au8, 1u8, 0x0Eu8, 0x0Bu8, 0u8, 40u8, 0x0Cu8, 0u8, 100u8, 0x10u8, 0u8, 51u8, 0x2Au8, 9u8]
+    d[4] = (d.len() - 1).to_u8()
+    let s = 0u64
+    for c in d[2..] { s += c.to_u64() }
+    d.push((s & 255).to_u8())
+    let .Reading { used, wx } = ecowitt_take(d) else { assert false; return }
+    // -5.0 C, 77 %, 1013.2 hPa, 270 degrees, 4 m/s with gusts of 10, 5.1 mm today
+    assert used == d.len() && wx.text() == "270/009g022t023P020h77b10132"
+    assert ecowitt_take(d[0..9]) is .More
+    d[10] = 1u8
+    assert ecowitt_take(d) is .Skip { .. }
+}
+
+test "stations and noise" {
+    let (w, m) = (Wx.new(), WxMemory.new())
+    assert w.text() == ""
+    let seed = 7u64
+    let b: Vec<u8> = []
+    for _ in 0..30000u64 { seed = (seed * 1103515245 + 12345) % 2147483648; b.push((seed / 512 % 256).to_u8()) }
+    for i in 0..29000u64 {
+        let _ = davis_take(b[i..i + 120], 1.0, mut m, i)
+        let _ = wx200_take(b[i..i + 40], mut w, mut m, i)
+        let _ = ecowitt_take(b[i..i + 60])
+    }
+    assert (wxnow_text("Dec 31 2026 17:00\n272/010g006t069r010p030P020h61b10150\n") ?? "").starts_with("272/010g006")
+    assert wxnow_text("no").is_none()
+}

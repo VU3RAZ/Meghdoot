@@ -7,10 +7,10 @@ pub const HEAD: f32 = 52.0
 pub const FOOT: f32 = 26.0
 
 @derive(Copy, Eq)
-pub enum Tab { Stations, Messages, Raw, Ports, Setup }
+pub enum Tab { Stations, Messages, Raw, Ports, Setup, Objects, Alerts, Log }
 
 @derive(Copy, Eq)
-pub enum Field { Search, Call, Lat, Lon, Symbol, Comment, Operator, Town, Radio, Antenna, Watts, Height, Gain, Beam, AirEvery, To, Text, Host, Port, Chan, Extra }
+pub enum Field { Search, Call, Lat, Lon, Symbol, Comment, Operator, Town, Radio, Antenna, Watts, Height, Gain, Beam, AirEvery, To, Text, Host, Port, Chan, Extra, RestEvery, LogDays, DbTo, Restore, AlertUrl, AlertWords, ObjName, ObjLat, ObjLon, ObjSymbol, ObjComment, ObjEvery }
 
 @derive(Eq)
 pub enum Msg {
@@ -37,6 +37,19 @@ pub enum Msg {
     ToggleTell
     ToggleTrack
     ToggleMine
+    ToggleRest
+    Digi { mode: str }
+    NextMake { slot: u64 }
+    GpsBy { slot: u64, how: str }
+    AddObject
+    OpenObject { i: u64 }
+    RemoveObject { i: u64 }
+    ToggleObject { i: u64 }
+    ObjectHere
+    ToggleLog
+    UseDb { kind: str }
+    ToggleAlerts
+    ShowAlert { id: str }
     Save
     HomeHere
     Beacon
@@ -118,7 +131,33 @@ pub struct App {
     /// Station numbers for the list, last heard first.
     order: Vec<u64>
     shown: u64
+    /// When the next report at rest is due.
+    rest_at: u64
+    /// When an interface was last started.
+    begun: u64
+    digi: aprs_core.Digi
+    /// Object whose settings are open; NONE for none.
+    obj: u64
+    alerts: Vec<aprs_core.Alert>
+    /// Which of them concern us.
+    near: Vec<bool>
+    alerts_at: u64
+    alerts_text: str
+    told: Vec<str>
+    alert: str
+    /// For the recorder, handed over after each step.
+    recs: Vec<Rec>
+    kept: str
+    folder: str
+    /// Settings of the recorder and the warnings have changed.
+    apply: bool
 }
+
+pub const NONE: u64 = 999999
+/// Added to the clock, so that times before the computer was started can be told, too.
+const EPOCH: u64 = 900000000000000
+
+fn time_now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + EPOCH }
 
 pub const MAX_ROWS: u64 = 80
 const SECOND: u64 = 1000000000
@@ -134,6 +173,8 @@ pub fn App.new(move set: Settings, move map: MapData, move icons: Icons) -> App 
         sheets: [ui.ImageId.none(), ui.ImageId.none()], front: 0, sheet_w: 0.0, sheet_h: 0.0, wheel_at: 0, segs: [], marks: [],
         held: false, moved: false, px: 0.0, py: 0.0, hover: "", picked: "", follow: false, labels: true,
         trails: true, mine: true, search: "", to: "", text: "", next_id: 1, order: [], shown: 0,
+        rest_at: 0, begun: 0, digi: aprs_core.Digi.new(), obj: NONE, alerts: [], near: [], alerts_at: 0, alerts_text: "off", told: [], alert: "",
+        recs: [], kept: "off", folder: "", apply: true,
     }
     a.go_home()
     a
@@ -293,21 +334,141 @@ fn App.can_send(a: App, i: u64) -> bool {
     f.send && a.states[f.slot].ready && (!f.proto.radio() || aprs_core.radio_call(a.call()))
 }
 
+fn App.record(mut a: App, i: u64, sent: bool, line: [u8]) needs { std.sys.Clock } {
+    if !a.set.log && a.set.db_kind == "no" { return }
+    let own: Vec<u8> = []
+    for c in line { own.push(c) }
+    a.recs.push(Rec.Line { at: std.sys.Clock.wall().ns, port: a.set.ifaces[i].proto.title(), sent: sent, line: own })
+}
+
+/// Hands a packet to interface number `i`.
+fn App.put(mut a: App, i: u64, move line: Vec<u8>, links: Vec<std.sync.Channel<Cmd>>) needs { std.sys.Clock } {
+    a.record(i, true, line)
+    let _ = links[a.set.ifaces[i].slot].send(Cmd.Send { line: move line })
+}
+
 /// Sends one packet of ours on interface number `i`.
-fn App.send_on(a: App, i: u64, info: str, links: Vec<std.sync.Channel<Cmd>>) {
+fn App.send_on(mut a: App, i: u64, info: str, links: Vec<std.sync.Channel<Cmd>>) needs { std.sys.Clock } {
     let f = a.set.ifaces[i]
     let path = std.text.ascii_upper_str(f.extra.trim())
     let via = if !f.proto.radio() { ",TCPIP*" } else if path.is_empty() { "" } else { ",${path}" }
-    let _ = links[f.slot].send(Cmd.Send { line: bytes_of("${a.call()}>APZBLD${via}:${info}") })
+    let line = bytes_of("${a.call()}>APZBLD${via}:${info}")
+    a.put(i, line, links)
 }
 
 /// Sends one packet of ours on every interface that may transmit.
-fn App.transmit(a: App, info: str, links: Vec<std.sync.Channel<Cmd>>) {
+fn App.transmit(mut a: App, info: str, links: Vec<std.sync.Channel<Cmd>>) needs { std.sys.Clock } {
     for i in 0..a.set.ifaces.len() { if a.can_send(i) { a.send_on(i, info, links) } }
 }
 
+/// Whether any interface may transmit.
+fn App.able(a: App) -> bool {
+    for i in 0..a.set.ifaces.len() { if a.can_send(i) { return true } }
+    false
+}
+
+/// Sends position or weather, and the station details.
+fn App.beacon(mut a: App, lat: f64, lon: f64, links: Vec<std.sync.Channel<Cmd>>) needs { std.sys.Clock } {
+    // A fresh weather report goes out with the weather station symbol.
+    let wx = !a.weather.is_empty() && a.now < a.weather_at + 300 * SECOND
+    let t = if wx { "/_" } else { a.set.sign() }
+    let info = aprs_core.position_info(lat, lon, t[0..1], t[1..2], if wx { "${a.weather}${a.set.comment}" } else { a.set.remark() })
+    a.transmit(info, links)
+    let about = a.set.about()
+    if a.set.tell && !about.is_empty() { a.transmit(about, links) }
+    a.rest_at = a.now + minutes(a.set.rest_every) * 60 * SECOND
+}
+
+/// Reports at rest, and objects, when they are due.
+fn App.regular(mut a: App, links: Vec<std.sync.Channel<Cmd>>) needs { std.sys.Clock } {
+    if !a.able() { return }
+    // Give the other interfaces a moment to come up, so that the first report goes out on all.
+    if a.now < a.begun + 20 * SECOND {
+        for f in a.set.ifaces { if f.send && a.states[f.slot].wanted && !a.states[f.slot].ready { return } }
+    }
+    if a.set.rest && a.now >= a.rest_at && !(a.set.track && a.motion.moving) {
+        // The last GPS position counts even when the GPS is silent now.
+        let place: Option<(f64, f64)> = if a.fix.ok { .Some((a.fix.lat, a.fix.lon)) } else { a.set.home() }
+        if place is .Some((lat, lon)) { a.beacon(lat, lon, links) }
+    }
+    for i in 0..a.set.objects.len() {
+        let o = a.set.objects[i].clone()
+        if a.now < o.at || !o.on && o.last == 0 { continue }
+        let info = object_text(o, o.on)
+        if info.is_empty() { continue }
+        a.transmit(info, links)
+        let me = a.call()
+        let _ = a.db.line("${me}>APZBLD:${info}", me, a.now, a.clock)
+        // An object that is taken off is announced three times, in case one gets lost.
+        a.set.objects[i].at = a.now + (if o.on { o.gap() * 60 } else { 20 }) * SECOND
+        if !o.on { a.set.objects[i].last = o.last - 1 }
+    }
+    let k = 0u64
+    while k < a.set.objects.len() {
+        if a.set.objects[k].drop && a.set.objects[k].last == 0 {
+            let _ = try a.set.objects.remove(k)
+            a.obj = NONE
+        } else { k += 1 }
+    }
+}
+
+fn object_text(o: Obj, live: bool) -> str needs { std.sys.Clock } {
+    let .Some((lat, lon)) = o.place() else { return "" }
+    let s = std.bytes.of_str(o.symbol)
+    let sign = if s.len() == 2 && s[0] > 32u8 && s[0] < 127u8 && s[1] > 32u8 && s[1] < 127u8 { o.symbol.clone() } else { "/-" }
+    aprs_core.object_info(o.name, live, wall_clock("%d%H%M"), lat, lon, sign, o.comment)
+}
+
+/// Switches object number `i` on or off.
+fn App.switch(mut a: App, i: u64) needs { std.sys.Clock } {
+    let o = a.set.objects[i].clone()
+    if o.on {
+        a.set.objects[i].on = false
+        // Nobody knows of it yet when it was never sent.
+        a.set.objects[i].last = if o.at == 0 { 0 } else { 3 }
+        a.set.objects[i].at = a.now
+        a.note = if o.at == 0 { "Object is off" } else { "Taking ${o.name} off the maps, for a minute" }
+    } else {
+        let name = aprs_core.object_name(o.name)
+        if name.is_empty() || o.place() is .None { a.note = "An object needs a name and a position"; return }
+        if a.station(name) is .Some(k) {
+            let s = a.db.stations[k]
+            if s.live && !std.text.eq_ignore_ascii_case(s.from, a.call()) { a.note = "${name} is already in use by ${s.from}"; return }
+        }
+        for k in 0..a.set.objects.len() { if k != i && a.set.objects[k].on && aprs_core.object_name(a.set.objects[k].name) == name { a.note = "You already have an object ${name}"; return } }
+        a.set.objects[i].name = name.clone()
+        a.set.objects[i].on = true
+        a.set.objects[i].at = 0
+        a.set.objects[i].last = 0
+        a.note = if a.able() { "" } else { "${name} goes out once an interface may send" }
+    }
+    // On our own map at once.
+    let info = object_text(a.set.objects[i], a.set.objects[i].on)
+    let me = a.call()
+    if me.len() >= 3 { let _ = a.db.line("${me}>APZBLD:${info}", me, a.now, a.clock); a.sort() }
+}
+
+/// Finds out which warnings are for us, and drops those that are over.
+fn App.weigh(mut a: App) needs { std.sys.Clock } {
+    a.alerts_at = a.now
+    let wall = std.sys.Clock.wall().ns
+    a.alerts.retain { x => end_of(x) > wall }
+    let place = a.home()
+    let near: Vec<bool> = []
+    for x in a.alerts {
+        let hit = x.names(a.set.alert_words)
+        if place is .Some((lat, lon)) { if x.covers(lat, lon) { hit = true } }
+        near.push(hit)
+        if hit && !a.told.any({ t => t == x.id }) {
+            a.told.push(x.id.clone())
+            a.note = "Warning for you: ${x.event}. See Alerts"
+        }
+    }
+    a.near = near
+}
+
 /// Sends our position from the GPS while moving, and once more after stopping.
-fn App.report(mut a: App, due: aprs_core.Due, links: Vec<std.sync.Channel<Cmd>>) {
+fn App.report(mut a: App, due: aprs_core.Due, links: Vec<std.sync.Channel<Cmd>>) needs { std.sys.Clock } {
     if due is .No { return }
     let t = a.set.sign()
     let alt: Option<f64> = if a.fix.has_alt { .Some(a.fix.alt_m) } else { .None }
@@ -325,18 +486,19 @@ fn App.report(mut a: App, due: aprs_core.Due, links: Vec<std.sync.Channel<Cmd>>)
         a.send_on(i, info, links)
         any = true
     }
-    if any { a.reports += 1 }
+    if any { a.reports += 1; a.rest_at = a.now + minutes(a.set.rest_every) * 60 * SECOND }
 }
 
 fn App.start(mut a: App, i: u64, links: Vec<std.sync.Channel<Cmd>>) {
     if a.call().len() < 3 { a.tab = .Setup; a.note = "Enter your callsign first"; return }
     let f = a.set.ifaces[i]
-    if f.host.trim().is_empty() { a.tab = .Ports; a.editing = f.slot; a.note = "Enter an address or a serial port"; return }
+    if f.host.trim().is_empty() { a.tab = .Ports; a.editing = f.slot; a.note = "Fill in where it is connected"; return }
     let chan = std.num.parse_u64(f.chan.trim()) ?? 0
     a.note = ""
     a.states[f.slot].wanted = true
+    a.begun = a.now
     let _ = links[f.slot].send(Cmd.Start { job: Job {
-        proto: f.proto, serial: f.serial(), host: f.host.trim(), port: f.port.trim(), chan: (chan % 16).to_u8(),
+        proto: f.proto, serial: f.serial(), host: f.host.trim(), port: f.port.trim(), chan: (chan % 16).to_u8(), make: f.chan.trim(),
         extra: f.extra.trim(), send: f.send, call: a.call(),
     } })
 }
@@ -353,21 +515,27 @@ fn App.restart(mut a: App, links: Vec<std.sync.Channel<Cmd>>) {
 }
 
 /// Passes a packet between the air and the internet when the iGate is on.
-fn App.pass_on(mut a: App, i: u64, line: [u8], links: Vec<std.sync.Channel<Cmd>>) {
+fn App.pass_on(mut a: App, i: u64, line: [u8], links: Vec<std.sync.Channel<Cmd>>) needs { std.sys.Clock } {
     let me = a.call()
+    let own = a.set.ifaces[i].proto
+    // A text-mode TNC cannot send a packet of another station.
+    if a.set.digi != "no" && (own == .Kiss || own == .Agwpe || own == .Kernel) && a.can_send(i) {
+        let mode = if a.set.digi == "wide" { aprs_core.DigiMode.Wide } else if a.set.digi == "fill" { aprs_core.DigiMode.FillIn } else { aprs_core.DigiMode.Own }
+        if a.digi.take(line, me, mode, a.now) is .Some(p) { a.put(i, p, links) }
+    }
     if a.set.ifaces[i].proto.radio() {
         let _ = a.gate.heard(line, a.now)
         if !a.set.gate_net { return }
         for k in 0..a.set.ifaces.len() {
             if a.set.ifaces[k].proto != .Internet || !a.can_send(k) { continue }
-            if a.gate.from_air(line, me, a.set.gate_air, a.now) is .Some(p) { let _ = links[a.set.ifaces[k].slot].send(Cmd.Send { line: p }) }
+            if a.gate.from_air(line, me, a.set.gate_air, a.now) is .Some(p) { a.put(k, p, links) }
             return
         }
     } else if a.set.ifaces[i].proto == .Internet && a.set.gate_air {
         for k in 0..a.set.ifaces.len() {
             if !a.set.ifaces[k].proto.radio() || !a.can_send(k) { continue }
             let path = std.text.ascii_upper_str(a.set.ifaces[k].extra.trim())
-            if a.gate.from_net(line, me, path, a.now) is .Some(p) { let _ = links[a.set.ifaces[k].slot].send(Cmd.Send { line: p }) }
+            if a.gate.from_net(line, me, path, a.now) is .Some(p) { a.put(k, p, links) }
             return
         }
     }
@@ -376,7 +544,7 @@ fn App.pass_on(mut a: App, i: u64, line: [u8], links: Vec<std.sync.Channel<Cmd>>
 fn App.call(a: App) -> str { std.text.ascii_upper_str(a.set.call.trim()) }
 
 fn App.may_send(mut a: App) -> bool {
-    for i in 0..a.set.ifaces.len() { if a.can_send(i) { return true } }
+    if a.able() { return true }
     a.note = if !a.running() { "Connect first" } else if !aprs_core.radio_call(a.call()) { "This callsign cannot be used on the air" } else { "Sending is off on every interface that is up. See Ports" }
     false
 }
@@ -401,6 +569,25 @@ fn App.edit(mut a: App, field: Field, text: str) {
         .AirEvery => a.set.air_every = t
         .To => a.to = t
         .Text => a.text = t
+        .RestEvery => a.set.rest_every = t
+        .LogDays => a.set.log_days = t
+        .DbTo => a.set.db_to = t
+        .Restore => a.set.restore = t
+        .AlertUrl => a.set.alert_url = t
+        .AlertWords => a.set.alert_words = t
+        .ObjName | .ObjLat | .ObjLon | .ObjSymbol | .ObjComment | .ObjEvery => {
+            let i = a.obj
+            // What goes on the air is changed only while it is off.
+            if i >= a.set.objects.len() || a.set.objects[i].on { return }
+            match field {
+                .ObjName => a.set.objects[i].name = t
+                .ObjLat => a.set.objects[i].lat = t
+                .ObjLon => a.set.objects[i].lon = t
+                .ObjSymbol => a.set.objects[i].symbol = t
+                .ObjComment => a.set.objects[i].comment = t
+                _ => a.set.objects[i].every = t
+            }
+        }
         _ => {
             let .Some(i) = a.iface(a.editing) else { return }
             match field {
@@ -438,9 +625,7 @@ fn App.compose(mut a: App) {
 /// Messages of ours that are due: first at once, then after 30, 60, 120 and 240 seconds.
 fn App.due(mut a: App) -> Vec<str> {
     let out: Vec<str> = []
-    let any = false
-    for i in 0..a.set.ifaces.len() { if a.can_send(i) { any = true } }
-    if !any { return out }
+    if !a.able() { return out }
     for i in 0..a.db.chats.len() {
         let c = a.db.chats[i]
         if !c.outgoing || c.acked || c.failed || a.now < c.next_ns { continue }
@@ -459,7 +644,7 @@ fn wall_clock(fmt: str) -> str needs { std.sys.Clock } {
 }
 
 fn App.tick(mut a: App, links: Vec<std.sync.Channel<Cmd>>, events: std.sync.Channel<Event>) needs { std.sys.Clock } {
-    a.now = std.sys.Clock.now()
+    a.now = time_now()
     a.clock = wall_clock("%H:%M:%S")
     let me = a.call()
     let any = false
@@ -478,11 +663,20 @@ fn App.tick(mut a: App, links: Vec<std.sync.Channel<Cmd>>, events: std.sync.Chan
                     a.fix_at = a.now
                     if a.set.track { a.report(due, links) }
                 }
+                .Kept { text } => a.kept = text
+                .Old { at, line } => {
+                    let behind = std.sys.Clock.wall().ns - at
+                    let age = if behind > 0 { behind.to_u64() } else { 0u64 }
+                    if age >= EPOCH { continue }
+                    any = true
+                    let _ = a.db.line(std.text.from_utf8_lossy(line), me, a.now - age, stamp(at, "%H:%M:%S"))
+                }
                 .Weather { text } => { a.weather = text; a.weather_at = a.now }
                 .Line { slot, line } => {
                     any = true
                     let .Some(i) = a.iface(slot) else { continue }
                     a.states[slot].packets += 1
+                    a.record(i, false, line)
                     a.pass_on(i, line, links)
                     let text = std.text.from_utf8_lossy(line)
                     let h = a.db.line(text, me, a.now, a.clock)
@@ -504,6 +698,8 @@ fn App.tick(mut a: App, links: Vec<std.sync.Channel<Cmd>>, events: std.sync.Chan
         if a.follow { a.center() }
     }
     for info in a.due() { a.transmit(info, links) }
+    a.regular(links)
+    if !a.alerts.is_empty() && a.now > a.alerts_at + 10 * SECOND { a.weigh() }
 }
 
 fn config_path() -> str needs { std.sys.Env } {
@@ -570,7 +766,70 @@ fn App.update(mut a: App, move msg: Msg, links: Vec<std.sync.Channel<Cmd>>, even
             if std.bytes.rfind_byte(std.bytes.of_str(path), 47u8) is .Some(cut) { let _ = try std.sys.Fs.make_dir_all(path[0..cut]) }
             let r = try std.sys.write_text(path, a.set.to_text())
             a.note = if r.is_ok() { "Saved" } else { "Could not save ${config_path()}" }
-            if r.is_ok() { a.restart(links); a.note = "Saved" }
+            if r.is_ok() { a.restart(links); a.note = "Saved"; a.apply = true }
+        }
+        .ToggleRest => { a.set.rest = !a.set.rest; a.rest_at = 0 }
+        .Digi { mode } => a.set.digi = mode
+        .NextMake { slot } => {
+            if a.iface(slot) is .Some(i) {
+                let make = next_make(a.set.ifaces[i].chan)
+                if make == "ecowitt" { a.set.ifaces[i].port = "45000" } else if a.set.ifaces[i].chan == "ecowitt" { a.set.ifaces[i].port = "2400" }
+                else if make == "davis" { a.set.ifaces[i].port = "19200" } else if make == "wx200" { a.set.ifaces[i].port = "9600" } else if make == "0" { a.set.ifaces[i].port = "2400" }
+                a.set.ifaces[i].chan = make
+            }
+        }
+        .GpsBy { slot, how } => { if a.iface(slot) is .Some(i) { a.set.ifaces[i].chan = how } }
+        .AddObject => {
+            if a.set.objects.len() >= 50 { a.note = "There is room for 50 objects"; return }
+            let (lat, lon) = aprs_core.unmercator(a.cx, a.cy)
+            a.set.objects.push(Obj.new(degrees(lat), degrees(lon)))
+            a.obj = a.set.objects.len() - 1
+        }
+        .OpenObject { i } => a.obj = if a.obj == i { NONE } else { i }
+        .ToggleObject { i } => { if i < a.set.objects.len() { a.switch(i) } }
+        .RemoveObject { i } => {
+            if i < a.set.objects.len() {
+                if a.set.objects[i].on { a.switch(i) }
+                a.set.objects[i].drop = true
+                a.obj = NONE
+                if a.set.objects[i].last == 0 || !a.able() { let _ = try a.set.objects.remove(i) }
+                a.note = "Removed. Press Save to keep it so"
+            }
+        }
+        .ObjectHere => {
+            if a.obj < a.set.objects.len() {
+                let (lat, lon) = aprs_core.unmercator(a.cx, a.cy)
+                a.edit(.ObjLat, degrees(lat))
+                a.edit(.ObjLon, degrees(lon))
+            }
+        }
+        .ToggleLog => { a.set.log = !a.set.log; a.apply = true }
+        .UseDb { kind } => { a.set.db_kind = kind; a.apply = true }
+        .ToggleAlerts => {
+            a.set.alerts = !a.set.alerts
+            a.apply = true
+            if !a.set.alerts { a.alerts.clear(); a.near.clear(); a.alert = "" }
+            a.alerts_text = if a.set.alerts { "fetching" } else { "off" }
+        }
+        .ShowAlert { id } => {
+            a.alert = if a.alert == id { "" } else { id }
+            for x in a.alerts {
+                if x.id != a.alert || x.rings.is_empty() { continue }
+                // The middle of the first area.
+                let (lo_x, lo_y, hi_x, hi_y) = (1.0f64, 1.0f64, 0.0f64, 0.0f64)
+                for p in x.rings[0] {
+                    let (px, py) = aprs_core.mercator(p.0, p.1)
+                    lo_x = lo_x.min(px)
+                    lo_y = lo_y.min(py)
+                    hi_x = hi_x.max(px)
+                    hi_y = hi_y.max(py)
+                }
+                a.cx = (lo_x + hi_x) / 2.0
+                a.cy = (lo_y + hi_y) / 2.0
+                a.follow = false
+                break
+            }
+            a.look()
         }
         .HomeHere => {
             let (lat, lon) = aprs_core.unmercator(a.cx, a.cy)
@@ -582,17 +841,8 @@ fn App.update(mut a: App, move msg: Msg, links: Vec<std.sync.Channel<Cmd>>, even
             if a.may_send() {
                 match a.home() {
                     .Some((lat, lon)) => {
-                        // A fresh weather report goes out with the weather station symbol.
-                        let wx = !a.weather.is_empty() && a.now < a.weather_at + 300 * SECOND
-                        let t = if wx { "/_" } else { a.set.sign() }
-                        let info = aprs_core.position_info(lat, lon, t[0..1], t[1..2], if wx { "${a.weather}${a.set.comment}" } else { a.set.remark() })
-                        a.transmit(info, links)
-                        a.note = "Position sent"
-                        let about = a.set.about()
-                        if a.set.tell && !about.is_empty() {
-                            a.transmit(about, links)
-                            a.note = "Position and station details sent"
-                        }
+                        a.beacon(lat, lon, links)
+                        a.note = if a.set.tell && !a.set.about().is_empty() { "Position and station details sent" } else { "Position sent" }
                     }
                     .None => a.note = "Enter your position under Setup, or start a GPS"
                 }
@@ -678,6 +928,16 @@ fn tile_dir() -> str needs { std.sys.Env } {
     "${cache}/meghdoot/tiles"
 }
 
+/// Where log files and the database go.
+fn record_dir() -> str needs { std.sys.Env } {
+    let own = std.sys.Env.var("MEGHDOOT_RECORDS") ?? ""
+    if !own.is_empty() { return own }
+    if std.os.windows() { return "${std.sys.Env.var("LOCALAPPDATA") ?? "."}/Meghdoot" }
+    let base = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    if base.is_empty() { base = "${std.sys.Env.var("HOME") ?? "."}/.local/share" }
+    "${base}/meghdoot"
+}
+
 fn data_dir() -> str needs { std.sys.Env, Native } {
     let own = std.sys.Env.var("MEGHDOOT_DATA") ?? ""
     if !own.is_empty() { return own }
@@ -693,7 +953,7 @@ fn decode_file(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let at = 0u64
     while at < bytes.len() {
         let end = std.bytes.find_byte(bytes, at, bytes.len(), 10u8)
-        let line = std.text.from_utf8_lossy(bytes[at..end]).trim()
+        let line = packet_of(std.text.from_utf8_lossy(bytes[at..end]).trim())
         at = end + 1
         if line.is_empty() || line.starts_with("#") { continue }
         let bad = db.bad
@@ -707,12 +967,32 @@ fn decode_file(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     0u8
 }
 
-fn step(mut a: App, move m: Msg, move c: ui.Cmds<Msg>, links: Vec<std.sync.Channel<Cmd>>, events: std.sync.Channel<Event>, host: u64, jobs: std.sync.Channel<TileJob>, news: std.sync.Channel<TileNews>) -> ui.Cmds<Msg> needs { std.sys.Clock, std.sys.Fs, std.sys.Env, ui.WindowHost, Native } {
+fn step(mut a: App, move m: Msg, move c: ui.Cmds<Msg>, links: Vec<std.sync.Channel<Cmd>>, events: std.sync.Channel<Event>, host: u64, jobs: std.sync.Channel<TileJob>, news: std.sync.Channel<TileNews>, recs: std.sync.Channel<Rec>, warn: std.sync.Channel<WarnJob>, warned: std.sync.Channel<WarnNews>) -> ui.Cmds<Msg> needs { std.sys.Clock, std.sys.Fs, std.sys.Env, ui.WindowHost, Native } {
     // Quicker while pictures are on their way.
     if m is .Tick { c.after(std.time.millis(if a.street_view() && !a.streets.missing.is_empty() { 50 } else { 200 }), .Tick) }
     if m is .Quit { c.push(ui.Effect<Msg>.Quit) }
     a.update(move m, links, events)
     a.refresh(host, jobs, news)
+    if a.apply {
+        a.apply = false
+        let _ = recs.send(Rec.Use { set: RecordSet {
+            log: a.set.log, days: std.num.parse_u64(a.set.log_days.trim()) ?? 90, kind: a.set.db_kind.clone(), to: a.set.db_to.trim(),
+            restore: std.f64.clamp(number(a.set.restore) ?? 24.0, 0.0, 240.0).to_u64(),
+        } })
+        let _ = warn.send(WarnJob.Use { on: a.set.alerts && a.set.alert_url.trim().starts_with("https://"), url: a.set.alert_url.trim() })
+        a.alerts_at = 0
+    }
+    if !a.recs.is_empty() {
+        for x in a.recs { let _ = recs.send(x.clone()) }
+        a.recs.clear()
+    }
+    let got = warned.try_recv()
+    if move got is .Ok(n) {
+        if a.set.alerts {
+            if n.ok { a.alerts = n.list.clone(); a.weigh() }
+            a.alerts_text = if n.ok { "${a.alerts.len()} in force, looked at ${a.clock} UTC" } else { "warnings cannot be fetched, trying again" }
+        }
+    }
     move c
 }
 
@@ -735,9 +1015,15 @@ pub fn main() -> u8 {
         let events: std.sync.Channel<Event> = std.sync.Channel.new(0)
         let jobs: std.sync.Channel<TileJob> = std.sync.Channel.new(0)
         let news: std.sync.Channel<TileNews> = std.sync.Channel.new(0)
+        let recs: std.sync.Channel<Rec> = std.sync.Channel.new(0)
+        let warn: std.sync.Channel<WarnJob> = std.sync.Channel.new(0)
+        let warned: std.sync.Channel<WarnNews> = std.sync.Channel.new(0)
         let host = win.host_handle()
+        app.folder = record_dir()
+        let folder = app.folder.clone()
         let store = tile_dir()
         if app.map.lines.is_empty() { app.note = "Map file not found: ${data_dir()}/world.amap" }
+        app.now = time_now()
         if (std.sys.Env.var("MEGHDOOT_AUTOCONNECT") ?? "") == "1" {
             for i in 0..app.set.ifaces.len() { if app.set.ifaces[i].on { app.start(i, links) } }
         }
@@ -745,19 +1031,28 @@ pub fn main() -> u8 {
             let tasks = Vec.new_linear()
             for i in 0..SLOTS { tasks.push_linear(fork { network(i, links[i], events) }) }
             let fetcher = fork { tile_task(store, jobs, news) }
+            let recorder = fork { record_task(folder, recs, events) }
+            let warner = fork { warn_task("${store}/../alerts", warn, warned) }
             let scene = ui.Scene.new<Msg>(1280.0, 800.0)
             // The first tick starts the timer, which then keeps itself going.
-            ui.dispatch_with(mut scene, mut app, .Tick, draw, { mut a, move m, move c => step(mut a, move m, move c, links, events, host, jobs, news) })
-            win.run_with(mut scene, mut app, 16u64, draw, { mut a, move m, move c => step(mut a, move m, move c, links, events, host, jobs, news) })
+            ui.dispatch_with(mut scene, mut app, .Tick, draw, { mut a, move m, move c => step(mut a, move m, move c, links, events, host, jobs, news, recs, warn, warned) })
+            win.run_with(mut scene, mut app, 16u64, draw, { mut a, move m, move c => step(mut a, move m, move c, links, events, host, jobs, news, recs, warn, warned) })
             for i in 0..SLOTS { let _ = links[i].send(Cmd.Quit) }
             let _ = jobs.send(TileJob.Quit)
+            let _ = recs.send(Rec.Quit)
+            let _ = warn.send(WarnJob.Quit)
             // The window goes at once, even when a task is still waiting for the network.
             win.close()
+            let _ = recorder.join()
             let _ = fetcher.join()
+            let _ = warner.join()
             tasks.drain_with { move t => let _ = t.join() }
         }
         jobs.release()
         news.release()
+        recs.release()
+        warn.release()
+        warned.release()
         links.drain_with { move l => l.release() }
         events.release()
         0u8

@@ -89,6 +89,8 @@ pub fn Db.line(mut db: Db, line: str, me: str, now: u64, clock: str) -> Heard {
     let .Some(r) = decode_line(line) else { db.bad += 1; return .Nothing }
     if r.kind is .Message { return db.message(r, me, clock) }
     let i = db.slot(r.name)
+    // Older than what is known: comes from the records.
+    if now < db.stations[i].heard { return .Nothing }
     db.stations[i].from = r.from.clone()
     db.stations[i].path = r.path.clone()
     db.stations[i].object = r.kind is .Object | .Item

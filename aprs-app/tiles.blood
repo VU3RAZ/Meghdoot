@@ -165,25 +165,31 @@ fn unpack(png: [u8]) -> Option<Vec<u8>> {
     }
 }
 
+/// Runs curl and waits for it. Arguments must not contain quotes.
+pub fn curl(more: Vec<str>) needs { std.sys.Process, Native } {
+    let args: Vec<str> = ["-q", "-s", "--fail", "-A", "Meghdoot/1.2 (APRS client)"]
+    for g in more { args.push(g.clone()) }
+    if std.os.windows() {
+        let line = "curl.exe"
+        for g in args { line.push(" \"${g.replace("\"", "")}\"") }
+        let _ = Native.run(std.bytes.of_str(line))
+    } else {
+        let c = std.sys.command("curl")
+        c.args = args
+        let _ = try std.sys.Process.run_status(c)
+    }
+}
+
 /// Fetches tiles into the store with curl, two at a time over one connection. True when any came.
 fn fetch(dir: str, ids: Vec<TileId>) -> bool needs { std.sys.Fs, std.sys.Process, Native } {
-    let c = std.sys.command("curl")
-    let args: Vec<str> = ["-q", "-s", "--fail", "--connect-timeout", "5", "--max-time", "12", "--parallel", "--parallel-max", "2", "-A", "Meghdoot/1.1 (APRS client)"]
+    let args: Vec<str> = ["--connect-timeout", "5", "--max-time", "12", "--parallel", "--parallel-max", "2"]
     for id in ids {
         let _ = try std.sys.Fs.make_dir_all("${dir}/${id.z}/${id.x}")
         args.push("-o")
         args.push("${tile_path(dir, id)}.part")
         args.push("https://tile.openstreetmap.org/${id.z}/${id.x}/${id.y}.png")
     }
-    if std.os.windows() {
-        // No argument contains a quote: they are fixed words, numbers and a folder.
-        let line = "curl.exe"
-        for g in args { line.push(" \"${g}\"") }
-        let _ = Native.run(std.bytes.of_str(line))
-    } else {
-        c.args = args
-        let _ = try std.sys.Process.run_status(c)
-    }
+    curl(args)
     let any = false
     for id in ids {
         let part = "${tile_path(dir, id)}.part"

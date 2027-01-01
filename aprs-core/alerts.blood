@@ -1,0 +1,192 @@
+namespace aprs_core
+
+// Public warnings in the Common Alerting Protocol (CAP), as disaster agencies publish them.
+
+pub struct Alert {
+    pub id: str
+    pub event: str
+    pub severity: str
+    pub sender: str
+    pub headline: str
+    pub advice: str
+    /// As written, with time zone.
+    pub expires: str
+    pub polygon_url: str
+    pub cancelled: bool
+    /// Warned areas as rings of (latitude, longitude).
+    pub rings: Vec<Vec<(f64, f64)>>
+}
+
+/// Text of the first element called `tag`, with or without a name space, from `from` on, and where it ends.
+priv fn element(x: str, tag: str, from: u64) -> Option<(str, u64)> {
+    let s = std.bytes.of_str(x)
+    let t = std.bytes.of_str(tag)
+    let i = from
+    while i < s.len() {
+        i = find(s, i, 60u8)
+        if i >= s.len() { return .None }
+        let n = i + 1
+        // A prefix such as "cap:".
+        let e = n
+        while e < s.len() && s[e] != 62u8 && s[e] != 32u8 && s[e] != 47u8 && e - n < 40 { if s[e] == 58u8 { n = e + 1 }; e += 1 }
+        if e - n == t.len() && cut(s, n, e) == tag {
+            let open = find(s, e, 62u8)
+            if open >= s.len() { return .None }
+            if s[open - 1] == 47u8 { return .Some(("", open + 1)) }
+            // The end tag: "</", maybe a prefix, the name.
+            let c = open + 1
+            while c + 1 < s.len() {
+                c = find(s, c, 60u8)
+                if c + 1 >= s.len() { return .None }
+                if s[c + 1] == 47u8 {
+                    let stop = find(s, c, 62u8)
+                    let name = cut(s, c + 2, stop)
+                    if name == tag || name.ends_with(":${tag}") { return .Some((unescape(cut(s, open + 1, c)), stop + 1)) }
+                }
+                c += 1
+            }
+            return .None
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn unescape(s: str) -> str {
+    let t = s.trim()
+    if t.starts_with("<![CDATA[") && t.ends_with("]]>") { return t[9..t.len() - 3].trim() }
+    t.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&apos;", "'").replace("&amp;", "&")
+}
+
+/// Addresses of the CAP messages a feed lists: RSS, or the web page NDMA's feed is.
+pub fn feed_links(feed: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = 0u64
+    let rss = feed.contains("<item")
+    while out.len() < 300 {
+        let link = ""
+        if rss {
+            let .Some((item, next)) = element(feed, "item", at) else { break }
+            at = next
+            if element(item, "link", 0) is .Some((l, _)) { link = l }
+        } else {
+            let s = std.bytes.of_str(feed)
+            let rest = feed[at..]
+            let .Ok(k) = try std.text.find(rest, "href=\"") else { break }
+            let from = at + k + 6
+            let end = find(s, from, 34u8)
+            link = unescape(cut(s, from, end))
+            at = end
+            if !link.contains("FetchXMLFile") { continue }
+        }
+        if link.starts_with("https://") && !link.contains("\"") && !link.contains(" ") && !out.any({ o => o == link }) { out.push(link) }
+    }
+    out
+}
+
+/// A short name for a link that is safe as a file name.
+pub fn link_id(link: str) -> str {
+    let out: Vec<u8> = []
+    let s = std.bytes.of_str(link)
+    for i in (if s.len() > 60 { s.len() - 60 } else { 0 })..s.len() {
+        let c = s[i]
+        let ok = is_digit(c) || c >= 65u8 && c <= 90u8 || c >= 97u8 && c <= 122u8
+        out.push(if ok { c } else { 95u8 })
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn get(x: str, tag: str) -> str { match element(x, tag, 0) { .Some((v, _)) => v, .None => "" } }
+
+pub fn cap_parse(x: str) -> Option<Alert> {
+    let id = get(x, "identifier")
+    if id.is_empty() { return .None }
+    // One <info> per language; English when there is one.
+    let info = ""
+    let at = 0u64
+    while element(x, "info", at) is .Some((v, next)) {
+        at = next
+        if info.is_empty() || get(v, "language").starts_with("en") && !get(info, "language").starts_with("en") { info = v }
+    }
+    if info.is_empty() { return .None }
+    let rings: Vec<Vec<(f64, f64)>> = []
+    let p = 0u64
+    while element(info, "polygon", p) is .Some((v, next)) { p = next; let r = ring(v); if r.len() > 2 { rings.push(r) } }
+    let url = ""
+    let q = 0u64
+    while element(info, "parameter", q) is .Some((v, next)) { q = next; if get(v, "valueName") == "Polygon URL" { url = get(v, "value") } }
+    let kind = get(x, "msgType")
+    .Some(Alert {
+        id: id, event: get(info, "event"), severity: get(info, "severity"), sender: get(x, "sender").replace("-", " "), headline: get(info, "headline"),
+        advice: get(info, "instruction"), expires: get(info, "expires"), polygon_url: if url.starts_with("https://") && !url.contains("\"") { url } else { "" },
+        cancelled: kind == "Cancel" || !(get(x, "status") is "Actual" | ""), rings: rings,
+    })
+}
+
+/// Rings of a separate polygon file.
+pub fn cap_rings(x: str) -> Vec<Vec<(f64, f64)>> {
+    let out: Vec<Vec<(f64, f64)>> = []
+    let p = 0u64
+    while element(x, "polygon", p) is .Some((v, next)) { p = next; let r = ring(v); if r.len() > 2 && out.len() < 200 { out.push(r) } }
+    out
+}
+
+/// "lat,lon lat,lon ...", thinned out to steps of about a kilometre.
+priv fn ring(text: str) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    for pair in text.replace("\n", " ").split(" ") {
+        let c = find(std.bytes.of_str(pair), 0, 44u8)
+        if c >= pair.len() { continue }
+        let lat = std.num.parse_f64(pair[0..c]) ?? 999.0
+        let lon = std.num.parse_f64(pair[c + 1..]) ?? 999.0
+        if !(lat.abs() <= 90.0 && lon.abs() <= 180.0) { continue }
+        if !out.is_empty() { let l = out[out.len() - 1]; if (l.0 - lat).abs() + (l.1 - lon).abs() < 0.012 { continue } }
+        if out.len() < 3000 { out.push((lat, lon)) }
+    }
+    out
+}
+
+pub fn Alert.covers(a: Alert, lat: f64, lon: f64) -> bool {
+    for r in a.rings {
+        let inside = false
+        let j = r.len() - 1
+        for i in 0..r.len() {
+            let (y1, x1) = r[i]
+            let (y2, x2) = r[j]
+            if (y1 > lat) != (y2 > lat) { if lon < (x2 - x1) * (lat - y1) / (y2 - y1) + x1 { inside = !inside } }
+            j = i
+        }
+        if inside { return true }
+    }
+    false
+}
+
+/// Whether one of the words, separated by commas, occurs in sender, event or headline.
+pub fn Alert.names(a: Alert, words: str) -> bool {
+    let all = std.text.ascii_upper_str("${a.sender} ${a.event} ${a.headline}")
+    for w in words.split(",") { let t = std.text.ascii_upper_str(w.trim()); if !t.is_empty() && all.contains(t) { return true } }
+    false
+}
+
+test "cap messages" {
+    let x = "<?xml version=\"1.0\"?><cap:alert xmlns:cap=\"urn\"><cap:identifier>IN-1</cap:identifier><cap:sender>Punjab-SDMA</cap:sender><cap:status>Actual</cap:status><cap:msgType>Update</cap:msgType><cap:note/>
+<cap:info><cap:language>HI</cap:language><cap:headline>x</cap:headline></cap:info><cap:info><cap:language>en-IN</cap:language><cap:event>Dense Fog</cap:event><cap:severity>Severe</cap:severity><cap:expires>2027-01-01T17:30:00+05:30</cap:expires>
+<cap:headline>Fog &amp; cold</cap:headline><cap:parameter><cap:valueName>Polygon URL</cap:valueName><cap:value>https://e.org/p?i=1&amp;b=2</cap:value></cap:parameter>
+<cap:area><cap:polygon>30.0,75.0 31.0,75.0 31.0,76.0 30.0,76.0 30.0,75.0</cap:polygon></cap:area></cap:info></cap:alert>"
+    let .Some(a) = cap_parse(x) else { assert false; return }
+    assert a.event == "Dense Fog" && a.headline == "Fog & cold" && a.sender == "Punjab SDMA" && a.polygon_url == "https://e.org/p?i=1&b=2" && !a.cancelled
+    assert a.covers(30.5, 75.5) && !a.covers(30.5, 76.5) && !a.covers(29.5, 75.5)
+    assert a.names("kerala, punjab") && !a.names("Kerala") && !a.names("") && !a.names(" , ")
+    assert cap_rings("<alert><polygon>1,1 1,2 2,2</polygon><polygon>5,5 5,6 6,6 junk 9</polygon></alert>").len() == 2
+    // Cut off anywhere it must not go wrong.
+    for i in 0..x.len() { let _ = cap_parse(x[0..i]) }
+}
+
+test "alert feeds" {
+    let web = "<a href=\"https://s.in/rss.xml\">All</a><a href=\"https://s.in/FetchXMLFile?identifier=17\">Fog</a><a href=\"https://s.in/FetchXMLFile?identifier=17\">Fog</a><a href=\"http://s.in/FetchXMLFile?identifier=18\">"
+    let l = feed_links(web)
+    assert l.len() == 1 && l[0].ends_with("=17") && link_id(l[0]) == "https___s_in_FetchXMLFile_identifier_17"
+    let r = feed_links("<rss><channel><link>https://no</link><item><title>a</title><link>https://e.org/1.xml</link></item><item><link>https://e.org/2.xml</link></item></channel></rss>")
+    assert r.len() == 2 && r[1] == "https://e.org/2.xml"
+    assert feed_links("").is_empty() && feed_links("<item><link>").is_empty()
+}

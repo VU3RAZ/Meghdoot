@@ -1,0 +1,109 @@
+namespace aprs_app
+
+// Fetches public warnings (CAP) now and then. The areas they cover come as separate, sometimes
+// large files; thinned out, they are kept on disk.
+
+pub enum WarnJob { Use { on: bool, url: str }, Quit }
+pub struct WarnNews { ok: bool, list: Vec<aprs_core.Alert> }
+
+const EVERY_NS: u64 = 600000000000
+
+/// When a warning ends; far away when it does not say.
+fn end_of(a: aprs_core.Alert) -> i64 { match try std.time.parse_rfc3339(a.expires) { .Ok(t) => t.ns, .Err(_) => 9000000000000000000 } }
+
+/// Fetches pairs of address and file.
+fn fetch_files(list: Vec<(str, str)>, seconds: u64) needs { std.sys.Process, Native } {
+    if list.is_empty() { return }
+    let args: Vec<str> = ["-sL", "--compressed", "--connect-timeout", "8", "--max-time", "${seconds}", "--max-filesize", "20000000", "--parallel", "--parallel-max", "2"]
+    for x in list { args.push("-o"); args.push(x.1.clone()); args.push(x.0.clone()) }
+    curl(args)
+}
+
+fn read_rings(path: str) -> Vec<Vec<(f64, f64)>> needs { std.sys.Fs } { aprs_core.cap_rings(std.sys.Fs.read_text(path) ?? "") }
+
+/// Polygon file, thinned out and written back small.
+fn shrink(path: str) needs { std.sys.Fs } {
+    let rings = read_rings(path)
+    let out = "<alert>"
+    for r in rings {
+        out.push("<polygon>")
+        for p in r { out.push("${degrees(p.0)},${degrees(p.1)} ") }
+        out.push("</polygon>\n")
+    }
+    out.push("</alert>")
+    let _ = try std.sys.write_text(path, out)
+}
+
+/// The warnings on disk that still hold, and the areas that are still to be fetched.
+fn gather(dir: str, links: Vec<str>, now: i64) -> (Vec<aprs_core.Alert>, Vec<(str, str)>) needs { std.sys.Fs } {
+    let list: Vec<aprs_core.Alert> = []
+    let want: Vec<(str, str)> = []
+    for l in links {
+        let id = aprs_core.link_id(l)
+        let .Some(a) = aprs_core.cap_parse(std.sys.Fs.read_text("${dir}/${id}.xml") ?? "") else { continue }
+        if a.cancelled || end_of(a) < now { continue }
+        if a.rings.is_empty() && !a.polygon_url.is_empty() {
+            let path = "${dir}/${id}.area"
+            a.rings = read_rings(path)
+            if (try std.sys.Fs.stat(path)).is_err() { want.push((a.polygon_url.clone(), path)) }
+        }
+        list.push(a)
+    }
+    (list, want)
+}
+
+pub fn warn_task(dir: str, jobs: std.sync.Channel<WarnJob>, out: std.sync.Channel<WarnNews>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Native } {
+    let on = false
+    let url = ""
+    let next = 0u64
+    loop {
+        match jobs.recv_timeout(1000000000) {
+            .Ok(j) => match j {
+                .Use { on: o, url: u } => { if o != on || u != url { next = 0 }; on = o; url = u.clone() }
+                .Quit => return
+            }
+            .Err(.Closed) => return
+            .Err(.Timeout) => {}
+        }
+        if !on || std.sys.Clock.now() < next { continue }
+        next = std.sys.Clock.now() + EVERY_NS
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        let feed = "${dir}/feed"
+        let _ = try std.sys.Fs.remove(feed)
+        fetch_files([(url.clone(), feed.clone())], 30)
+        let links = aprs_core.feed_links(std.sys.Fs.read_text(feed) ?? "")
+        let got = (try std.sys.Fs.stat(feed)).is_ok()
+        if !got || links.is_empty() {
+            // Try again sooner. An empty feed is a good one, too.
+            if !got { next = std.sys.Clock.now() + EVERY_NS / 10 }
+            let _ = out.send(WarnNews { ok: got, list: [] })
+            continue
+        }
+        let old: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) ?? []
+        for e in old {
+            let known = e.name == "feed" || links.any({ l => e.name.starts_with("${aprs_core.link_id(l)}.") })
+            if !known && (e.name.ends_with(".xml") || e.name.ends_with(".area")) { let _ = try std.sys.Fs.remove("${dir}/${e.name}") }
+        }
+        let want: Vec<(str, str)> = []
+        for l in links { let p = "${dir}/${aprs_core.link_id(l)}.xml"; if (try std.sys.Fs.stat(p)).is_err() { want.push((l.clone(), p)) } }
+        while !want.is_empty() {
+            let part: Vec<(str, str)> = []
+            while part.len() < 20 && part.len() < want.len() { part.push(want[part.len()].clone()) }
+            fetch_files(part, 30)
+            want.drop_front(part.len())
+            if jobs.len() > 0 { break }
+        }
+        let now = std.sys.Clock.wall().ns
+        let (list, areas) = gather(dir, links, now)
+        let _ = out.send(WarnNews { ok: true, list: list })
+        while !areas.is_empty() && jobs.len() == 0 {
+            let part: Vec<(str, str)> = []
+            while part.len() < 4 && part.len() < areas.len() { part.push(areas[part.len()].clone()) }
+            fetch_files(part, 60)
+            for p in part { shrink(p.1) }
+            areas.drop_front(part.len())
+            let (more, _) = gather(dir, links, now)
+            let _ = out.send(WarnNews { ok: true, list: more })
+        }
+    }
+}
