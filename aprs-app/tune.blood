@@ -1,0 +1,282 @@
+namespace aprs_app
+
+// Sets the radio to a frequency and a mode, through the same connection as push-to-talk: CI-V or Hamlib's rigctld.
+
+/// A place to listen: what the dial has to show, and who is there.
+pub struct Spot { hz: u64, name: str }
+
+/// Below 30 MHz the sound goes out as upper sideband, above as FM.
+pub fn fm_at(hz: u64) -> bool { hz >= 30000000 }
+pub fn mode_at(hz: u64) -> str { if fm_at(hz) { "FM" } else { "USB" } }
+
+/// 300 baud: the middle between both tones on the air. In use are 1600 and 1800 Hz above 10.1476 and 7.0476 MHz, and below
+/// 7.0486 and 14.103 MHz in LSB, which are 7.0452 and 14.0996 MHz in USB.
+const HF: [(u64, str); 4] = [(10149300, "30 m, worldwide"), (7049300, "40 m, Europe"), (7046900, "40 m, Australia"), (14101300, "20 m, Europe")]
+const VHF: [(u64, str); 12] = [(144390000, "Americas, South-East Asia"), (144800000, "Europe, Russia, South Africa"), (144575000, "New Zealand"), (144640000, "China, Taiwan"),
+    (144660000, "Japan"), (144930000, "Uruguay, Panama"), (145175000, "Australia"), (145570000, "Brazil"),
+    (145825000, "Satellites"), (437825000, "Space station ISS"), (432500000, "Europe, 70 cm"), (431040000, "Japan, 70 cm")]
+const FAST: [(u64, str); 2] = [(144640000, "Japan"), (431060000, "Japan, 70 cm")]
+
+/// What is usual for the modem as it is set; none where nothing is agreed on.
+pub fn Sound.spots(s: Sound) -> Vec<Spot> {
+    let spec = s.spec()
+    let out: Vec<Spot> = []
+    if spec.kind == .Afsk && spec.bps <= 300 {
+        // With other tones the dial stands elsewhere for the same signal on the air.
+        let middle = ((spec.mark + spec.space) / 2.0).round().to_u64()
+        for x in HF { out.push(Spot { hz: x.0 - std.num.min(middle, 5000), name: x.1.clone() }) }
+    } else if spec.kind == .Afsk && spec.bps == 1200 {
+        for x in VHF { out.push(Spot { hz: x.0, name: x.1.clone() }) }
+    } else if spec.kind == .Fsk && spec.bps == 9600 {
+        for x in FAST { out.push(Spot { hz: x.0, name: x.1.clone() }) }
+    }
+    out
+}
+
+/// A frequency typed in MHz; None when no radio goes there.
+pub fn dial_of(t: str) -> Option<u64> {
+    let .Some(f) = number(t) else { return .None }
+    if f < 0.1 || f > 6000.0 { return .None }
+    .Some((f * 1000000.0).round().to_u64())
+}
+
+/// 10147600 as 10.1476: at least three digits after the point.
+pub fn mhz(hz: u64) -> str {
+    let t = "${1000000 + hz % 1000000}"
+    let n = 7u64
+    while n > 4 && std.bytes.of_str(t)[n - 1] == 48u8 { n -= 1 }
+    "${hz / 1000000}.${t[1..n]}"
+}
+
+/// Whether the radio can be told anything.
+pub fn Sound.tunes(s: Sound) -> bool { s.ptt == "civ" || s.ptt == "rigctl" || s.ptt == "yaesu" || s.ptt == "kenwood" || s.ptt == "ft817" }
+
+fn civ_frame(address: u64, body: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = [0xFEu8, 0xFEu8, address.to_u8(), 0xE0u8]
+    for b in body { out.push(b) }
+    out.push(0xFDu8)
+    out
+}
+
+/// Ten digits, two in each byte, the last ones first.
+fn civ_digits(hz: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let left = hz
+    for _ in 0..5u64 { out.push((left % 10 + left / 10 % 10 * 16).to_u8()); left = left / 100 }
+    out
+}
+fn civ_number(d: [u8]) -> u64 {
+    let v = 0u64
+    for i in 0..d.len() { let b = d[d.len() - 1 - i].to_u64(); v = v * 100 + b / 16 * 10 + b % 16 }
+    v
+}
+
+/// The body of the first whole frame from the radio to us that answers a question for the frequency (`read`) or a command. Our own, which many cables give back, and news for everybody are passed over.
+fn civ_answer(got: [u8], address: u64, read: bool) -> Option<Vec<u8>> {
+    let i = 0u64
+    while i + 5 < got.len() {
+        if got[i] != 0xFEu8 || got[i + 1] != 0xFEu8 || got[i + 2] == 0xFEu8 { i += 1; continue }
+        let end = i + 4
+        while end < got.len() && got[end] != 0xFDu8 { end += 1 }
+        if end >= got.len() { return .None }
+        let fits = if read { got[i + 4] == 3u8 } else { got[i + 4] == 0xFBu8 || got[i + 4] == 0xFAu8 }
+        if fits && got[i + 2] == 0xE0u8 && got[i + 3].to_u64() == address {
+            let body: Vec<u8> = []
+            for j in i + 4..end { body.push(got[j]) }
+            return .Some(body)
+        }
+        i = end + 1
+    }
+    .None
+}
+
+/// Sends a command to a CI-V radio and waits for its answer.
+fn civ_ask(port: u64, address: u64, body: Vec<u8>) -> Option<Vec<u8>> needs { std.sys.Clock, Native } {
+    let part = std.buf.filled<u8>(256, 0u8)
+    // What came before is no answer to this.
+    for _ in 0..20u64 {
+        let old: [u8] = std.buf.slice_mut<u8>(mut part, 0, 256)
+        if Native.ptt_read(port, mut old) <= 0 { break }
+    }
+    if Native.ptt_write(port, civ_frame(address, body)) == 0 { return .None }
+    let got: Vec<u8> = []
+    let until = std.sys.Clock.now() + 500 * MS
+    while std.sys.Clock.now() < until {
+        let n = {
+            let into: [u8] = std.buf.slice_mut<u8>(mut part, 0, 256)
+            Native.ptt_read(port, mut into)
+        }
+        if n < 0 { return .None }
+        if n == 0 { std.sys.Clock.sleep(std.time.millis(5)); continue }
+        let view: [u8] = std.buf.slice<u8>(part, 0, n.to_u64())
+        for b in view { got.push(b) }
+        if civ_answer(got, address, body[0] == 3u8) is .Some(a) { return .Some(a) }
+    }
+    .None
+}
+
+/// Sends a line to rigctld and gives back its answer; None when it does not answer in time.
+fn rig_ask(fd: std.os.Fd, line: str, ms: u64) -> Option<str> needs { std.sys.Net, std.sys.Clock } {
+    let got = std.bytes.Bytes.new()
+    // What came too late for an earlier question.
+    while (std.sys.Net.readable(fd) ?? 0) > 0 { if (std.sys.Net.recv_upto(fd, mut got, 4096) ?? 0) == 0 { return .None } }
+    got.clear()
+    let r = try std.sys.Net.send(fd, std.bytes.of_str("${line}\n"))
+    if !r.is_ok() { return .None }
+    let until = std.sys.Clock.now() + ms * MS
+    while std.sys.Clock.now() < until {
+        if (std.sys.Net.readable(fd) ?? 0) == 0 { std.sys.Clock.sleep(std.time.millis(5)); continue }
+        if (std.sys.Net.recv_upto(fd, mut got, 4096) ?? 0) == 0 { return .None }
+        let text = std.text.from_utf8_lossy(got.view_of())
+        if text.ends_with("\n") { return .Some(text) }
+    }
+    .None
+}
+
+/// FB is the radio's yes.
+fn agreed(a: Option<Vec<u8>>) -> bool { match a { .Some(b) => b.len() == 1 && b[0] == 0xFBu8, .None => false } }
+
+/// Frequency first, then mode. Gives back what the radio says it has now, for the window.
+fn Ptt.tune(p: Ptt, hz: u64) -> Result<str, str> needs { std.sys.Net, std.sys.Clock, Native } {
+    if p.rig is .Some(fd) {
+        match rig_ask(fd, "F ${hz}", 2000) {
+            .None => return .Err("rigctld does not answer")
+            .Some(t) => if !t.contains("RPRT 0") { return .Err("the radio does not take ${mhz(hz)} MHz") }
+        }
+        // The data mode takes its sound from the computer; not every radio has one.
+        let mode = ""
+        for m in [if fm_at(hz) { "PKTFM" } else { "PKTUSB" }, mode_at(hz)] {
+            if rig_ask(fd, "M ${m} 0", 2000) is .Some(t) { if t.contains("RPRT 0") { mode = m.clone(); break } }
+        }
+        if mode.is_empty() { return .Err("the radio is on ${mhz(hz)} MHz but does not take ${mode_at(hz)}") }
+        let now = match rig_ask(fd, "f", 2000) { .Some(t) => whole(t.trim()), .None => 0u64 }
+        if now != hz { return .Err("the radio does not say that it is on ${mhz(hz)} MHz") }
+        return .Ok("${mode_at(hz)}${if mode.starts_with("PKT") { " data" } else { "" }}")
+    }
+    if p.kind == "yaesu" || p.kind == "kenwood" { return text_tune(p.port, p.kind == "yaesu", hz) }
+    if p.kind == "ft817" { return old_tune(p.port, hz) }
+    if p.kind != "civ" { return .Err("needs CI-V or rigctld") }
+    // Asking first brings in every late answer to something earlier, such as letting go of push-to-talk.
+    if civ_ask(p.port, p.arg, [3u8]).is_none() { return .Err("the radio does not answer on CI-V") }
+    let put: Vec<u8> = [5u8]
+    for d in civ_digits(hz) { put.push(d) }
+    let first = civ_ask(p.port, p.arg, put)
+    if first.is_none() { return .Err("the radio does not answer on CI-V") }
+    if !agreed(first) { return .Err("the radio does not take ${mhz(hz)} MHz") }
+    if !agreed(civ_ask(p.port, p.arg, [6u8, if fm_at(hz) { 5u8 } else { 1u8 }, 1u8])) { return .Err("the radio is on ${mhz(hz)} MHz but does not take ${mode_at(hz)}") }
+    // Data mode with the wide filter, as the IC-7300 and its relatives have it. Older ones refuse and stay in plain USB or FM.
+    let data = agreed(civ_ask(p.port, p.arg, [0x1Au8, 6u8, 1u8, 1u8]))
+    let now = match civ_ask(p.port, p.arg, [3u8]) { .Some(b) => if b.len() == 6 && b[0] == 3u8 { let all: [u8] = b; civ_number(all[1..]) } else { 0u64 }, .None => 0u64 }
+    if now != hz { return .Err("the radio does not say that it is on ${mhz(hz)} MHz") }
+    .Ok("${mode_at(hz)}${if data { " data" } else { "" }}")
+}
+
+/// What follows `start` in the answer up to the semicolon.
+fn text_ask(port: u64, line: str, start: str) -> Option<str> needs { std.sys.Clock, Native } {
+    // An answer may be lost behind a late "?;".
+    for _ in 0..2u64 {
+        let t = std.text.from_utf8_lossy(port_ask(port, std.bytes.of_str(line), 400, 59u8))
+        for part in t.split(";") { if part.starts_with(start) && part.len() > start.len() { return .Some(part[start.len()..].clone()) } }
+    }
+    .None
+}
+
+/// Yaesu and Kenwood say nothing when they obey, so every step is asked back.
+fn text_tune(port: u64, yaesu: bool, hz: u64) -> Result<str, str> needs { std.sys.Clock, Native } {
+    let .Some(old) = text_ask(port, "FA;", "FA") else { return .Err("the radio does not answer") }
+    // As many digits as the radio uses itself.
+    let digits = "${hz}"
+    while digits.len() < old.len() { digits = "0${digits}" }
+    let _ = Native.ptt_write(port, std.bytes.of_str("FA${digits};"))
+    std.sys.Clock.sleep(std.time.millis(100))
+    if whole(text_ask(port, "FA;", "FA") ?? "") != hz { return .Err("the radio does not take ${mhz(hz)} MHz") }
+    let fm = fm_at(hz)
+    if yaesu {
+        for m in [if fm { "A" } else { "C" }, if fm { "4" } else { "2" }] {
+            let _ = Native.ptt_write(port, std.bytes.of_str("MD0${m};"))
+            std.sys.Clock.sleep(std.time.millis(100))
+            if (text_ask(port, "MD0;", "MD0") ?? "") == m { return .Ok("${mode_at(hz)}${if m == "A" || m == "C" { " data" } else { "" }}") }
+        }
+    } else {
+        let m = if fm { "4" } else { "2" }
+        let _ = Native.ptt_write(port, std.bytes.of_str("MD${m};"))
+        std.sys.Clock.sleep(std.time.millis(100))
+        if (text_ask(port, "MD;", "MD") ?? "") == m {
+            let _ = Native.ptt_write(port, std.bytes.of_str("DA1;"))
+            std.sys.Clock.sleep(std.time.millis(100))
+            return .Ok("${mode_at(hz)}${if (text_ask(port, "DA;", "DA") ?? "") == "1" { " data" } else { "" }}")
+        }
+    }
+    .Err("the radio is on ${mhz(hz)} MHz but does not take ${mode_at(hz)}")
+}
+
+/// FT-817 and its relatives: five bytes each time, and steps of 10 Hz.
+fn old_tune(port: u64, hz: u64) -> Result<str, str> needs { std.sys.Clock, Native } {
+    let ask: [u8; 5] = [0u8, 0u8, 0u8, 0u8, 3u8]
+    if old_yaesu(port_ask(port, ask, 300, 0u8)) is .None { return .Err("the radio does not answer") }
+    let put: Vec<u8> = []
+    let tens = civ_digits(hz / 10)
+    for i in 0..4u64 { put.push(tens[3 - i]) }
+    put.push(1u8)
+    let _ = port_ask(port, put, 200, 0u8)
+    let now = match old_yaesu(port_ask(port, ask, 300, 0u8)) { .Some(x) => x.0, .None => 0u64 }
+    if now != hz / 10 * 10 { return .Err("the radio does not take ${mhz(hz)} MHz") }
+    for m in [if fm_at(hz) { 0x0Cu8 } else { 0x0Au8 }, if fm_at(hz) { 8u8 } else { 1u8 }] {
+        let _ = port_ask(port, [m, 0u8, 0u8, 0u8, 7u8], 200, 0u8)
+        if old_yaesu(port_ask(port, ask, 300, 0u8)) is .Some((_, is)) {
+            if is & 0x7Fu8 == m { return .Ok(if m == 0x0Cu8 { "packet" } else if m == 0x0Au8 { "digital: choose USER-U or PSK31-U in its menu" } else { mode_at(hz) }) }
+        }
+    }
+    .Err("the radio is on ${mhz(hz)} MHz but does not take ${mode_at(hz)}")
+}
+
+/// Tells the window how it went.
+fn tuned(slot: u64, hz: u64, r: Result<str, str>, out: std.sync.Channel<Event>) {
+    let _ = match r {
+        .Ok(mode) => out.send(Event.Dial { slot: slot, hz: hz, text: "Radio is on ${mhz(hz)} MHz, ${mode}" })
+        .Err(why) => out.send(Event.Dial { slot: slot, hz: 0, text: "Not done: ${why}" })
+    }
+}
+
+/// For a modem that is stopped or does not send: opens the connection for this only.
+fn tune_once(slot: u64, s: Sound, hz: u64, out: std.sync.Channel<Event>) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, Native } {
+    match Ptt.open(s) {
+        .Err(why) => tuned(slot, hz, .Err(why.clone()), out)
+        .Ok(p) => {
+            tuned(slot, hz, p.tune(hz), out)
+            p.close()
+            let Ptt { rig: rig, .. } = move p
+            if move rig is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+        }
+    }
+}
+
+test "the dial" {
+    let s = Sound.default()
+    assert s.spots().len() == 12 && s.spots()[1].hz == 144800000
+    s.choose("300")
+    assert s.spots()[0].hz == 10147600 && s.spots()[1].hz == 7047600 && s.spots()[2].hz == 7045200 && s.spots()[3].hz == 14099600
+    s.put("mark", "2110")
+    s.put("space", "2310")
+    assert s.spots()[0].hz == 10147090
+    s.choose("9600")
+    assert s.spots().len() == 2
+    s.choose("2400a")
+    assert s.spots().is_empty()
+    assert mhz(10147600) == "10.1476" && mhz(144800000) == "144.800" && mhz(7047090) == "7.04709" && mhz(145000000) == "145.000"
+    assert dial_of("144.39") == .Some(144390000u64) && dial_of(" 10.1476 ") == .Some(10147600u64) && dial_of("x") is .None && dial_of("144390") is .None
+    assert !fm_at(29999999) && fm_at(50000000)
+}
+
+test "CI-V frequencies" {
+    assert civ_digits(145825000) == [0u8, 0x50u8, 0x82u8, 0x45u8, 1u8]
+    assert civ_number(civ_digits(10147600)) == 10147600
+    assert civ_frame(0x94, [3u8]) == [0xFEu8, 0xFEu8, 0x94u8, 0xE0u8, 3u8, 0xFDu8]
+    // Our own command given back, news for everybody, then the answer.
+    let got: Vec<u8> = [0xFEu8, 0xFEu8, 0x94u8, 0xE0u8, 3u8, 0xFDu8, 0xFEu8, 0xFEu8, 0u8, 0x94u8, 0u8, 1u8, 0xFDu8, 0xFEu8, 0xFEu8, 0xE0u8, 0x94u8, 0xFBu8]
+    assert civ_answer(got, 0x94, false) is .None
+    got.push(0xFDu8)
+    assert civ_answer(got, 0x94, false) == .Some([0xFBu8])
+    // That is no answer to a question for the frequency.
+    assert civ_answer(got, 0x94, true) is .None
+}

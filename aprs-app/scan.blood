@@ -1,0 +1,301 @@
+namespace aprs_app
+
+// Looks for radios on the serial ports and says how each one is used.
+
+/// A radio that answered. `kind`, `speed`, `arg` and `rts` are the push-to-talk settings that reach it.
+pub struct Radio { port: str, dev: str, name: str, kind: str, speed: str, arg: str, rts: bool, bands: Bands, card: str }
+
+/// What it covers: short wave, VHF and UHF, or both.
+@derive(Copy, Eq)
+pub enum Bands { Hf, Vhf, All }
+
+/// `skip`: ports that belong to other interfaces. `rts`: switch the RTS line on, which some radios wait for.
+struct ScanJob { skip: Vec<str>, rts: bool }
+
+/// A serial port: its lasting name, its short name, "vendor:product:interface" in hexadecimal, and the sound card in the same device.
+struct Plug { port: str, dev: str, id: str, busy: bool, card: str }
+
+/// CI-V addresses as they leave the factory, which the radio also gives as its identity.
+const ICOM: [(u64, str, Bands); 32] = [(0x94, "Icom IC-7300", .Hf), (0xB6, "Icom IC-7300MK2", .Hf), (0x98, "Icom IC-7610", .Hf), (0xB2, "Icom IC-7760", .Hf), (0xA4, "Icom IC-705", .All),
+    (0xA2, "Icom IC-9700", .Vhf), (0xAC, "Icom IC-905", .Vhf), (0x88, "Icom IC-7100", .All), (0x7C, "Icom IC-9100", .All), (0x76, "Icom IC-7200", .Hf), (0x80, "Icom IC-7410", .Hf),
+    (0x7A, "Icom IC-7600", .Hf), (0x74, "Icom IC-7700", .Hf), (0x6A, "Icom IC-7800", .Hf), (0x8E, "Icom IC-7850/7851", .Hf), (0x70, "Icom IC-7000", .All), (0x5E, "Icom IC-718", .Hf),
+    (0x66, "Icom IC-746PRO/7400", .All), (0x56, "Icom IC-746", .All), (0x6E, "Icom IC-756PROIII", .Hf), (0x64, "Icom IC-756PROII", .Hf), (0x5C, "Icom IC-756PRO", .Hf), (0x50, "Icom IC-756", .Hf),
+    (0x68, "Icom IC-703", .Hf), (0x58, "Icom IC-706MKIIG", .All), (0x4E, "Icom IC-706MKII", .All), (0x48, "Icom IC-706", .All), (0x60, "Icom IC-910H", .Vhf), (0x28, "Icom IC-725", .Hf),
+    (0x96, "Icom IC-R8600 (receiver)", .All), (0x1070, "Xiegu G90", .Hf), (0x1090, "Xiegu G90S", .Hf)]
+const YAESU: [(u64, str, Bands); 19] = [(570, "Yaesu FT-991", .All), (670, "Yaesu FT-991A", .All), (135, "Yaesu FT-891", .Hf), (761, "Yaesu FTDX10", .Hf), (800, "Yaesu FT-710", .Hf), (840, "Yaesu FTX-1", .All),
+    (681, "Yaesu FTDX101D", .Hf), (682, "Yaesu FTDX101MP", .Hf), (462, "Yaesu FTDX3000", .Hf), (362, "Yaesu FTDX5000", .Hf), (583, "Yaesu FTDX1200", .Hf), (310, "Yaesu FT-950", .Hf), (251, "Yaesu FT-2000", .Hf),
+    (252, "Yaesu FT-2000D", .Hf), (241, "Yaesu FT-450", .Hf), (244, "Yaesu FT-450D", .Hf), (101, "Yaesu FTDX9000D", .Hf), (102, "Yaesu FTDX9000", .Hf), (103, "Yaesu FTDX9000MP", .Hf)]
+const KENWOOD: [(u64, str, Bands); 14] = [(20, "Kenwood TS-480, or one that says so (QMX, truSDX)", .Hf), (21, "Kenwood TS-590S", .Hf), (23, "Kenwood TS-590SG", .Hf), (24, "Kenwood TS-890S", .Hf), (22, "Kenwood TS-990S", .Hf),
+    (19, "Kenwood TS-2000", .All), (17, "Elecraft K2, K3, KX2, KX3 or Kenwood TS-570D", .Hf), (18, "Kenwood TS-570S", .Hf), (15, "Kenwood TS-870S", .Hf), (9, "Kenwood TS-850", .Hf), (10, "Kenwood TS-450S", .Hf),
+    (11, "Kenwood TS-690S", .Hf), (13, "Kenwood TS-50", .Hf), (7, "Kenwood TS-790", .Vhf)]
+
+fn find_radio(list: [(u64, str, Bands)], id: u64) -> Option<(str, Bands)> {
+    for r in list { if r.0 == id { return .Some((r.1.clone(), r.2)) } }
+    .None
+}
+
+/// USB makers whose serial ports are found in radios and in their cables. Others, such as programmers and GPS receivers, are not touched.
+fn may_be_radio(id: str) -> bool {
+    if id.is_empty() { return true }
+    for v in ["10c4:", "0403:", "067b:", "1a86:", "0c26:", "2166:"] { if id.starts_with(v) { return true } }
+    false
+}
+
+fn plugs() -> Vec<Plug> needs { Native } {
+    let part = std.buf.filled<u8>(16384, 0u8)
+    let n = {
+        let into: [u8] = std.buf.slice_mut<u8>(mut part, 0, 16384)
+        Native.plugs(mut into)
+    }
+    let out: Vec<Plug> = []
+    for l in text_of(part, n).split("\n") {
+        let w: Vec<str> = []
+        for x in l.split("\t") { w.push(x.clone()) }
+        if w.len() == 5 { out.push(Plug { port: w[0].clone(), dev: w[1].clone(), id: w[2].clone(), busy: w[3] == "1", card: w[4].clone() }) }
+    }
+    out
+}
+
+/// Sends, and gives back everything that arrives in that time, or until the byte `end`.
+fn port_ask(port: u64, send: [u8], ms: u64, end: u8) -> Vec<u8> needs { std.sys.Clock, Native } {
+    let part = std.buf.filled<u8>(256, 0u8)
+    for _ in 0..20u64 {
+        let old: [u8] = std.buf.slice_mut<u8>(mut part, 0, 256)
+        if Native.ptt_read(port, mut old) <= 0 { break }
+    }
+    let got: Vec<u8> = []
+    if Native.ptt_write(port, send) == 0 { return got }
+    let until = std.sys.Clock.now() + ms * MS
+    while std.sys.Clock.now() < until {
+        let n = {
+            let into: [u8] = std.buf.slice_mut<u8>(mut part, 0, 256)
+            Native.ptt_read(port, mut into)
+        }
+        if n < 0 { break }
+        if n == 0 { std.sys.Clock.sleep(std.time.millis(5)); continue }
+        let view: [u8] = std.buf.slice<u8>(part, 0, n.to_u64())
+        for b in view { got.push(b) }
+        // An end mark of 0 waits for the full time.
+        if end != 0 && got.len() > send.len() && got[got.len() - 1] == end { break }
+        if got.len() > 2000 { break }
+    }
+    got
+}
+
+/// "Who are you" to every address known, in one go. Address 0 means everybody, but an IC-7300 does not answer to it.
+fn civ_call() -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in civ_frame(0, [0x19u8, 0u8]) { out.push(b) }
+    for b in civ_frame(0, [3u8]) { out.push(b) }
+    for r in ICOM { if r.0 < 256 { for b in civ_frame(r.0, [0x19u8, 0u8]) { out.push(b) } } }
+    out
+}
+
+/// Address and identity from the answers to "who are you" and "which frequency".
+fn civ_who(got: [u8]) -> Option<(u64, u64)> {
+    let found: Option<(u64, u64)> = .None
+    let i = 0u64
+    while i + 5 < got.len() {
+        if got[i] != 0xFEu8 || got[i + 1] != 0xFEu8 || got[i + 2] == 0xFEu8 { i += 1; continue }
+        let end = i + 4
+        while end < got.len() && got[end] != 0xFDu8 && got[end] != 0xFEu8 { end += 1 }
+        if end >= got.len() { break }
+        // Cut off by the next one: bytes get lost when both sides talk at once.
+        if got[end] == 0xFEu8 { i = end; continue }
+        let from = got[i + 3].to_u64()
+        if got[i + 2] == 0xE0u8 && from != 0xE0 && from != 0 {
+            if got[i + 4] == 0x19u8 && end - i == 7 { return .Some((from, got[i + 6].to_u64())) }
+            // Xiegu answers with two bytes.
+            if got[i + 4] == 0x19u8 && end - i == 8 && got[i + 6] == 0u8 { return .Some((from, 0x1000 + got[i + 7].to_u64())) }
+            if got[i + 4] == 3u8 && end - i == 10 && found.is_none() { found = .Some((from, from)) }
+        }
+        i = end + 1
+    }
+    found
+}
+
+/// "ID0570;" is a Yaesu, "ID021;" a Kenwood or one that talks like it: how many digits, and the number.
+fn text_who(got: [u8]) -> Option<(u64, u64)> {
+    let i = 0u64
+    while i + 1 < got.len() {
+        if got[i] == 73u8 && got[i + 1] == 68u8 {
+            let (n, v) = (0u64, 0u64)
+            let j = i + 2
+            while j < got.len() && got[j] >= 48u8 && got[j] <= 57u8 { v = v * 10 + (got[j] - 48u8).to_u64(); n += 1; j += 1 }
+            if j < got.len() && got[j] == 59u8 && (n == 3 || n == 4) { return .Some((n, v)) }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The answer of an FT-817, FT-857 or FT-897: four bytes of frequency in tens of hertz and the mode.
+/// A late yes to something earlier, or our question given back by the cable, may stand before it.
+fn old_yaesu(all: [u8]) -> Option<(u64, u8)> {
+    if all.len() < 5 || all.len() > 10 { return .None }
+    let got = all[all.len() - 5..]
+    for i in 0..4u64 { if got[i] % 16u8 > 9u8 || got[i] / 16u8 > 9u8 { return .None } }
+    let hz = 0u64
+    for i in 0..4u64 { hz = hz * 100 + (got[i] / 16u8).to_u64() * 10 + (got[i] % 16u8).to_u64() }
+    hz = hz * 10
+    let m = got[4] & 0x7Fu8
+    let known = m <= 4u8 || m == 6u8 || m == 8u8 || m == 10u8 || m == 12u8
+    if known && hz >= 100000 && hz <= 470000000 { .Some((hz, got[4])) } else { .None }
+}
+
+fn short_name(dev: str) -> str { dev.replace("/dev/", "") }
+
+/// True when the program is ending.
+fn ending(asks: std.sync.Channel<ScanJob>) -> bool { asks.is_closed() }
+
+/// Tries the known languages one after the other. Only questions are asked; nothing is set.
+fn probe(p: Plug, port: u64, rts: bool, asks: std.sync.Channel<ScanJob>) -> Option<Radio> needs { std.sys.Clock, Native } {
+    let found = Radio { port: p.port.clone(), dev: p.dev.clone(), name: "", kind: "", speed: "", arg: "", rts: rts, bands: .All, card: p.card.clone() }
+    // First, because other questions could mean something to these.
+    for speed in [4800u32, 9600u32, 38400u32] {
+        if ending(asks) { return .None }
+        Native.ptt_speed(port, speed)
+        if old_yaesu(port_ask(port, [0u8, 0u8, 0u8, 0u8, 3u8], 200, 0u8)) is .Some(_) {
+            return .Some(Radio { name: "Yaesu FT-817, FT-857 or FT-897", kind: "ft817", speed: "${speed}", bands: .All, ..found })
+        }
+    }
+    for speed in [19200u32, 115200u32, 9600u32, 4800u32, 38400u32] {
+        // Radios that find the speed by themselves may miss the first one.
+        for _ in 0..2u64 {
+            if ending(asks) { return .None }
+            Native.ptt_speed(port, speed)
+            let ask = civ_call()
+            let got = port_ask(port, ask, 200 + ask.len() * 10000 / speed.to_u64(), 0u8)
+            if civ_who(got) is .Some((at, id)) {
+                let (name, bands) = find_radio(ICOM, id) ?? ("Icom or compatible, address ${hex2(at)}h", Bands.All)
+                return .Some(Radio { name: name, kind: "civ", speed: "${speed}", arg: hex2(at), bands: bands, ..found })
+            }
+        }
+    }
+    for speed in [38400u32, 4800u32, 9600u32, 115200u32, 57600u32, 19200u32] {
+        if ending(asks) { return .None }
+        Native.ptt_speed(port, speed)
+        // The first semicolon ends whatever came before.
+        let got = port_ask(port, std.bytes.of_str(";ID;"), 250, 0u8)
+        if text_who(got) is .Some((n, id)) {
+            let yaesu = n == 4
+            let (name, bands) = if yaesu { find_radio(YAESU, id) ?? ("Yaesu, number ${id}", Bands.All) } else { find_radio(KENWOOD, id) ?? ("Kenwood or compatible, number ${id}", Bands.All) }
+            // These take the sound from the data socket with TX1.
+            return .Some(Radio { name: name, kind: if yaesu { "yaesu" } else { "kenwood" }, speed: "${speed}", arg: if !yaesu && id >= 20 && id <= 24 { "TX1" } else { "" }, bands: bands, ..found })
+        }
+    }
+    for speed in [9600u32, 57600u32] {
+        if ending(asks) { return .None }
+        Native.ptt_speed(port, speed)
+        let t = std.text.from_utf8_lossy(port_ask(port, std.bytes.of_str("\rID\r"), 250, 0u8))
+        for m in ["TM-D710", "TM-D700", "TM-V71", "TH-D72", "TH-D74", "TH-D75", "TH-D7"] {
+            if t.contains("ID ${m}") { return .Some(Radio { name: "Kenwood ${m}", kind: "vox", speed: "${speed}", bands: .Vhf, ..found }) }
+        }
+    }
+    // Handhelds know only the cloning language; asked for it they say what they are. Nothing is read or written.
+    Native.ptt_speed(port, 9600u32)
+    let magics: [([u8; 7], str); 4] = [([0x50u8, 0xBBu8, 0xFFu8, 0x20u8, 0x12u8, 0x07u8, 0x25u8], "Baofeng UV-5R or similar"), ([0x50u8, 0xBBu8, 0xFFu8, 0x20u8, 0x13u8, 0x01u8, 0x05u8], "Baofeng UV-82 or similar"),
+        ([0x50u8, 0xBBu8, 0xFFu8, 0x01u8, 0x25u8, 0x98u8, 0x4Du8], "Baofeng UV-5R, first series"), ([0x50u8, 0xBBu8, 0xFFu8, 0x20u8, 0x14u8, 0x04u8, 0x13u8], "Baofeng BF-A58 or similar")]
+    for m in magics {
+        if ending(asks) { return .None }
+        for i in 0..6u64 { let one: [u8] = m.0; let _ = Native.ptt_write(port, one[i..i + 1]); std.sys.Clock.sleep(std.time.millis(10)) }
+        let last: [u8] = m.0
+        let got = port_ask(port, last[6..7], 300, 0u8)
+        if got.len() > 0 && got[got.len() - 1] == 6u8 {
+            let ident = port_ask(port, [2u8], 500, 0xDDu8)
+            if ident.len() >= 8 && ident[ident.len() - 1] == 0xDDu8 {
+                let _ = port_ask(port, [6u8], 200, 6u8)
+                return .Some(Radio { name: m.1.clone(), kind: "vox", bands: .Vhf, ..found })
+            }
+        }
+    }
+    Native.ptt_speed(port, 115200u32)
+    for m in [("PROGRAMBFNORMALU", "Baofeng UV-17Pro or similar"), ("PROGRAMCOLORPROU", "Baofeng UV-17Pro GPS, 5RM or similar")] {
+        if ending(asks) { return .None }
+        let got = port_ask(port, std.bytes.of_str(m.0), 400, 6u8)
+        if got.len() > 0 && got[got.len() - 1] == 6u8 { return .Some(Radio { name: m.1.clone(), kind: "vox", bands: .Vhf, ..found }) }
+    }
+    .None
+}
+
+fn hex2(v: u64) -> str { let d = "0123456789ABCDEF"; "${d[v / 16 % 16..v / 16 % 16 + 1]}${d[v % 16..v % 16 + 1]}" }
+
+fn next_ask(asks: std.sync.Channel<ScanJob>) -> Option<ScanJob> { try asks.recv() }
+
+/// Asks on one port and tells what came of it.
+fn scan_port(p: Plug, rts: bool, asks: std.sync.Channel<ScanJob>, out: std.sync.Channel<Event>) needs { std.sys.Clock, Native } {
+    let name = short_name(p.dev)
+    let port = Native.ptt_open(std.bytes.of_str(p.port), 19200u32)
+    if port == 0 { let _ = out.send(Event.Scan { text: "${name}: ${why_not()}", silent: false, done: false }); return }
+    // The first of both ports in newer Yaesu radios is for control only, and wants RTS.
+    let on = rts || p.id == "10c4:ea70:00"
+    if on { let _ = Native.ptt_line(port, 0i32, 1i32) }
+    let r = probe(p, port, on, asks)
+    Native.ptt_close(port)
+    let _ = match r {
+        .Some(x) => out.send(Event.Found { radio: x.clone() })
+        .None => out.send(Event.Scan { text: "${name}: no radio answered", silent: true, done: false })
+    }
+}
+
+/// Serves the "Scan for radios" key until the program ends. All ports are asked at the same time.
+fn scan_task(asks: std.sync.Channel<ScanJob>, out: std.sync.Channel<Event>) needs { std.sys.Clock, std.tasks.Tasks, Native } {
+    while true {
+        let .Some(job) = next_ask(asks) else { return }
+        let all = plugs()
+        let list: Vec<Plug> = []
+        for p in all {
+            let why = if job.skip.any({ s => s == p.port || s == p.dev }) { "belongs to another interface" } else if !may_be_radio(p.id) { "not a radio, left alone" } else if p.busy { "in use, stop what uses it first" } else { "" }
+            if why.is_empty() { list.push(p.clone()) } else { let _ = out.send(Event.Scan { text: "${short_name(p.dev)}: ${why}", silent: false, done: false }) }
+        }
+        if !list.is_empty() {
+            let _ = out.send(Event.Looking { text: if list.len() == 1 { "Asking on ${short_name(list[0].dev)}" } else { "Asking on ${list.len()} ports" } })
+            scope {
+                let tasks = Vec.new_linear()
+                for i in 0..list.len() { tasks.push_linear(fork { scan_port(list[i], job.rts, asks, out) }) }
+                for t in move tasks { let _ = t.join() }
+            }
+        }
+        let _ = out.send(Event.Scan { text: if all.is_empty() { "No serial port found" } else { "" }, silent: false, done: true })
+    }
+}
+
+/// Sets a sound modem up for a radio that was found. Sending stays as it is.
+fn Iface.fit(mut f: Iface, r: Radio) {
+    f.choose(if r.bands == .Hf { "300" } else { "1200" })
+    f.snd.radio = r.name.clone()
+    f.snd.ptt = r.kind.clone()
+    if r.kind != "vox" {
+        f.snd.ptt_port = r.port.clone()
+        f.snd.ptt_speed = r.speed.clone()
+        f.snd.ptt_arg = r.arg.clone()
+        f.snd.flip = r.rts
+    }
+    if !r.card.is_empty() { f.host = r.card.clone(); f.snd.output = r.card.clone() }
+}
+
+test "answers of radios" {
+    // Both questions given back by the cable, then the answer of an IC-7300 at a changed address.
+    let got: Vec<u8> = [0xFEu8, 0xFEu8, 0u8, 0xE0u8, 0x19u8, 0u8, 0xFDu8, 0xFEu8, 0xFEu8, 0u8, 0xE0u8, 3u8, 0xFDu8, 0xFEu8, 0xFEu8, 0xE0u8, 0x95u8, 0x19u8, 0u8, 0x94u8, 0xFDu8]
+    assert civ_who(got) == .Some((0x95u64, 0x94u64))
+    assert civ_who([0xFEu8, 0xFEu8, 0xE0u8, 0x70u8, 0x19u8, 0u8, 0u8, 0x70u8, 0xFDu8]) == .Some((0x70u64, 0x1070u64))
+    assert civ_who([0xFEu8, 0xFEu8, 0xE0u8, 0x58u8, 3u8, 0u8, 0x50u8, 0x82u8, 0x45u8, 1u8, 0xFDu8]) == .Some((0x58u64, 0x58u64))
+    assert civ_who([0xFEu8, 0xFEu8, 0u8, 0xE0u8, 0x19u8, 0u8, 0xFDu8]) is .None
+    assert civ_who([0xFEu8, 0xFEu8, 0x98u8, 0xE0u8, 0x19u8, 0xFEu8, 0xFEu8, 0xE0u8, 0x94u8, 0x19u8, 0u8, 0x94u8, 0xFDu8]) == .Some((0x94u64, 0x94u64))
+    assert civ_who(civ_call()) is .None && civ_call().len() == 223
+    assert text_who(std.bytes.of_str("?;ID0570;")) == .Some((4u64, 570u64)) && text_who(std.bytes.of_str("ID021;")) == .Some((3u64, 21u64))
+    assert text_who(std.bytes.of_str(";ID;")) is .None && text_who(std.bytes.of_str("ID02")) is .None
+    assert old_yaesu([0x14u8, 0x48u8, 0u8, 0u8, 8u8]) == .Some((144800000u64, 8u8))
+    assert old_yaesu([0xF0u8, 0x14u8, 0x48u8, 0u8, 0u8, 8u8]) == .Some((144800000u64, 8u8))
+    assert old_yaesu([0u8, 0u8, 0u8, 0u8, 3u8]) is .None && old_yaesu([0xFEu8, 0u8, 0u8, 0u8, 3u8]) is .None
+    assert hex2(0x94) == "94" && hex2(10) == "0A"
+    assert may_be_radio("10c4:ea60:00") && !may_be_radio("0483:374e:02")
+}
+
+test "a modem fitted to a radio" {
+    let f = Iface.new(0, .Sound)
+    let r = Radio { port: "/dev/x", dev: "/dev/ttyUSB0", name: "Icom IC-7300", kind: "civ", speed: "19200", arg: "94", rts: false, bands: .Hf, card: "plughw:CARD=CODEC,DEV=0" }
+    f.fit(r)
+    assert f.snd.mode == "300" && f.snd.ptt == "civ" && f.snd.ptt_arg == "94" && f.host == "plughw:CARD=CODEC,DEV=0" && f.snd.output == f.host
+    assert f.extra.is_empty() && !f.send && f.snd.spots()[0].hz == 10147600 && f.snd.tunes()
+}

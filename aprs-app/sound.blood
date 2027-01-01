@@ -37,6 +37,7 @@ fn Ptt.open(s: Sound) -> Result<Ptt, str> needs { std.sys.Net, std.sys.Dns, std.
         arg = hex(s.ptt_arg)
         if arg == 0 || arg > 0xDF { return .Err("the CI-V address is missing") }
     }
+    if s.ptt == "kenwood" && s.ptt_arg.trim() == "TX1" { arg = 1 }
     if s.ptt == "cm108" {
         if std.os.windows() { return .Err("CM108 works on Linux only") }
         if !to.starts_with("/dev/hidraw") { return .Err("a CM108 is a device like /dev/hidraw0") }
@@ -45,6 +46,8 @@ fn Ptt.open(s: Sound) -> Result<Ptt, str> needs { std.sys.Net, std.sys.Dns, std.
     }
     let port = Native.ptt_open(std.bytes.of_str(to), whole(s.ptt_speed).to_u32())
     if port == 0 { return .Err(why_not()) }
+    // Some radios answer only while RTS is on.
+    if s.flip && (s.ptt == "yaesu" || s.ptt == "kenwood" || s.ptt == "ft817" || s.ptt == "civ") { let _ = Native.ptt_line(port, 0i32, 1i32) }
     if !key_port(s.ptt, port, arg, s.flip, false) { Native.ptt_close(port); return .Err("push-to-talk does not work on this port") }
     .Ok(Ptt { kind: s.ptt.clone(), port: port, rig: .None, flip: s.flip, arg: arg, on: false })
 }
@@ -53,6 +56,9 @@ fn key_port(kind: str, port: u64, arg: u64, flip: bool, on: bool) -> bool needs 
     match kind {
         "rts" | "dtr" => Native.ptt_line(port, if kind == "dtr" { 1i32 } else { 0i32 }, if on != flip { 1i32 } else { 0i32 }) != 0
         "civ" => Native.ptt_write(port, civ(arg, on)) != 0
+        "yaesu" => Native.ptt_write(port, std.bytes.of_str(if on { "TX1;" } else { "TX0;" })) != 0
+        "kenwood" => Native.ptt_write(port, std.bytes.of_str(if !on { "RX;" } else if arg == 1 { "TX1;" } else { "TX;" })) != 0
+        "ft817" => Native.ptt_write(port, [0u8, 0u8, 0u8, 0u8, if on { 8u8 } else { 0x88u8 }]) != 0
         "cm108" => Native.ptt_write(port, cm108(arg, on)) != 0
         _ => false
     }
@@ -62,20 +68,8 @@ fn key_port(kind: str, port: u64, arg: u64, flip: bool, on: bool) -> bool needs 
 fn Ptt.key(mut p: Ptt, on: bool) -> bool needs { std.sys.Net, std.sys.Clock, Native } {
     p.on = on
     if p.rig is .Some(fd) {
-        let r = try std.sys.Net.send(fd, std.bytes.of_str(if on { "T 1\n" } else { "T 0\n" }))
-        if !r.is_ok() { return false }
         // rigctld answers "RPRT 0" when the radio has done it.
-        let until = std.sys.Clock.now() + 1000 * MS
-        let got = std.bytes.Bytes.new()
-        while std.sys.Clock.now() < until {
-            let waiting = std.sys.Net.readable(fd) ?? 0
-            if waiting == 0 { std.sys.Clock.sleep(std.time.millis(5)); continue }
-            if (std.sys.Net.recv_upto(fd, mut got, 4096) ?? 0) == 0 { return false }
-            let text = std.text.from_utf8_lossy(got.view_of())
-            if text.contains("RPRT 0") { return true }
-            if text.contains("RPRT -") { return false }
-        }
-        return false
+        return match rig_ask(fd, if on { "T 1" } else { "T 0" }, 1000) { .Some(t) => t.contains("RPRT 0"), .None => false }
     }
     p.kind == "vox" || key_port(p.kind, p.port, p.arg, p.flip, on)
 }
@@ -139,17 +133,18 @@ fn sound_session(slot: u64, job: Job, cmds: std.sync.Channel<Cmd>, out: std.sync
     after
 }
 
-fn on_air(slot: u64, job: Job, spec: aprs_core.ModemSpec, ear: u64, mouth: u64, chans: u64, move ptt: Ptt, cmds: std.sync.Channel<Cmd>, out: std.sync.Channel<Event>) -> After needs { std.sys.Net, std.sys.Clock, Native } {
+fn on_air(slot: u64, job: Job, spec: aprs_core.ModemSpec, ear: u64, mouth: u64, chans: u64, move ptt: Ptt, cmds: std.sync.Channel<Cmd>, out: std.sync.Channel<Event>) -> After needs { std.sys.Net, std.sys.Dns, std.sys.Clock, Native } {
     let after = modem_loop(slot, job, spec, ear, mouth, chans, mut ptt, cmds, out)
     // Every way out of the loop passes here: no sound, and the radio receives.
     if mouth != 0 { Native.snd_drop(mouth) }
     ptt.close()
+    let _ = out.send(Event.Tx { slot: slot, ms: 0 })
     let Ptt { rig: rig, .. } = move ptt
     if move rig is .Some(fd) { std.sys.Net.close_quiet(move fd) }
     after
 }
 
-fn modem_loop(slot: u64, job: Job, spec: aprs_core.ModemSpec, ear: u64, mouth: u64, chans: u64, mut ptt: Ptt, cmds: std.sync.Channel<Cmd>, out: std.sync.Channel<Event>) -> After needs { std.sys.Net, std.sys.Clock, Native } {
+fn modem_loop(slot: u64, job: Job, spec: aprs_core.ModemSpec, ear: u64, mouth: u64, chans: u64, mut ptt: Ptt, cmds: std.sync.Channel<Cmd>, out: std.sync.Channel<Event>) -> After needs { std.sys.Net, std.sys.Dns, std.sys.Clock, Native } {
     let modem = aprs_core.Modem.new(spec)
     let s = job.snd
     let lead = std.num.clamp(whole(s.lead), 20, 5000)
@@ -170,6 +165,7 @@ fn modem_loop(slot: u64, job: Job, spec: aprs_core.ModemSpec, ear: u64, mouth: u
     let dice = std.sys.Clock.now() | 1
     let heard_at = std.sys.Clock.now()
     let told_at = 0u64
+    let drawn_at = 0u64
     let told = ""
     let extra = ""
     // Loudest since somebody began to send.
@@ -183,6 +179,11 @@ fn modem_loop(slot: u64, job: Job, spec: aprs_core.ModemSpec, ear: u64, mouth: u
                 .Quit => return .Quit
                 .Send { line } => if job.send && queue.len() < 30 {
                     if aprs_core.line_to_frame(line) is .Some(f) { queue.push(Waiting { frame: f, since: std.sys.Clock.now() }) }
+                }
+                .Tune { snd, hz } => {
+                    if talking { tuned(slot, hz, .Err("wait until sending has ended"), out) }
+                    else if s.tunes() && job.send && snd.ptt == s.ptt && snd.ptt_port == s.ptt_port && snd.ptt_arg == s.ptt_arg { tuned(slot, hz, ptt.tune(hz), out) }
+                    else { tune_once(slot, snd, hz, out) }
                 }
                 .Tone { which } => if which == 9 { if talking && tone != 9 { limit = 0 } } else if job.send && !talking { tone = which }
             }
@@ -224,6 +225,8 @@ fn modem_loop(slot: u64, job: Job, spec: aprs_core.ModemSpec, ear: u64, mouth: u
                 Native.snd_drop(mouth)
                 if !ptt.key(false) { return .Lost { why: "push-to-talk does not answer" } }
                 talking = false
+                told_at = 0
+                let _ = out.send(Event.Tx { slot: slot, ms: 0 })
                 tone = 9
                 deaf = now + 100 * MS
                 // Others get their chance before our next one.
@@ -253,8 +256,14 @@ fn modem_loop(slot: u64, job: Job, spec: aprs_core.ModemSpec, ear: u64, mouth: u
                 // Two seconds more than it takes, then the radio is let go whatever the card says.
                 limit = now + raw.len() * 1000 / spec.rate * MS + 2000 * MS
                 talking = true
+                told_at = 0
+                let _ = out.send(Event.Tx { slot: slot, ms: raw.len() * 1000 / spec.rate + 2000 })
                 if !ptt.key(true) { return .Lost { why: "push-to-talk does not answer" } }
             }
+        }
+        if now >= drawn_at && !(talking && !s.duplex) {
+            drawn_at = now + 200 * MS
+            if modem.scope() is .Some(x) { let _ = out.send(Event.Picture { slot: slot, scope: x }) }
         }
         // Tell.
         if now >= told_at {

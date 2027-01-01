@@ -2,7 +2,7 @@ namespace aprs_app
 
 // Meghdoot: start-up and the update step. Drawing is in draw.blood.
 
-pub const SIDE: f32 = 350.0
+pub const SIDE: f32 = 384.0
 pub const HEAD: f32 = 52.0
 pub const FOOT: f32 = 26.0
 
@@ -56,6 +56,16 @@ pub enum Msg {
     ToggleAlerts
     ShowAlert { id: str }
     Save
+    Theme { name: str }
+    Large { on: bool }
+    ToggleSignal
+    ClearPath { slot: u64 }
+    ToggleSpots
+    Fold { slot: u64 }
+    Scan { rts: bool }
+    UseRadio { at: u64 }
+    OwnSpot { slot: u64, text: str }
+    Tune { slot: u64, hz: u64 }
     HomeHere
     Beacon
     SendText
@@ -73,7 +83,8 @@ pub enum Msg {
 }
 
 /// What an interface is doing.
-pub struct State { wanted: bool, up: bool, ready: bool, text: str, packets: u64 }
+/// `tx` and `rx`: until when the lamps are lit. `sent`: the last position on short wave; `owed`: where we stopped is still to be told there.
+pub struct State { wanted: bool, up: bool, ready: bool, text: str, packets: u64, tx: u64, rx: u64, scope: Option<aprs_core.Scope>, dial: u64, dialled: str, sent: u64, owed: bool }
 
 pub struct App {
     set: Settings
@@ -159,6 +170,22 @@ pub struct App {
     folder: str
     /// Settings of the recorder and the warnings have changed.
     apply: bool
+    /// Light colours now; what the computer uses; and whether the window has to be told.
+    light: bool
+    daylight: bool
+    dress: bool
+    /// Show the picture of the signal in the cards of sound modems.
+    signal: bool
+    /// Show the list of frequencies there, too.
+    spots: bool
+    /// Heading at the last real movement.
+    heading: f64
+    headed: bool
+    /// The scan for radios: what it does now, what it said about ports, and what it found.
+    scanning: str
+    scanned: Vec<str>
+    silent: bool
+    radios: Vec<Radio>
 }
 
 pub const NONE: u64 = 999999
@@ -172,7 +199,7 @@ const SECOND: u64 = 1000000000
 
 pub fn App.new(move set: Settings, move map: MapData, move icons: Icons) -> App {
     let states: Vec<State> = []
-    for _ in 0..SLOTS { states.push(State { wanted: false, up: false, ready: false, text: "stopped", packets: 0 }) }
+    for _ in 0..SLOTS { states.push(State { wanted: false, up: false, ready: false, text: "stopped", packets: 0, tx: 0, rx: 0, scope: .None, dial: 0, dialled: "", sent: 0, owed: false }) }
     let a = App {
         set: move set, db: aprs_core.Db.new(), map: move map, icons: move icons, tab: .Stations,
         states: states, gate: aprs_core.Gate.new(), editing: SLOTS, ports: [], looked: false, ears: [], mouths: [],
@@ -182,7 +209,7 @@ pub fn App.new(move set: Settings, move map: MapData, move icons: Icons) -> App 
         held: false, moved: false, px: 0.0, py: 0.0, hover: "", picked: "", follow: false, labels: true,
         trails: true, mine: true, search: "", to: "", text: "", next_id: 1, order: [], shown: 0,
         rest_at: 0, begun: 0, digi: aprs_core.Digi.new(), obj: NONE, alerts: [], near: [], alerts_at: 0, alerts_text: "off", told: [], alert: "",
-        recs: [], kept: "off", folder: "", apply: true,
+        recs: [], kept: "off", folder: "", apply: true, light: false, daylight: false, dress: true, signal: true, spots: false, heading: 0.0, headed: false, scanning: "", scanned: [], silent: false, radios: [],
     }
     a.go_home()
     a
@@ -198,6 +225,9 @@ pub fn App.iface(a: App, slot: u64) -> Option<u64> {
     for i in 0..a.set.ifaces.len() { if a.set.ifaces[i].slot == slot { return .Some(i) } }
     .None
 }
+
+/// Whether any interface is sending right now.
+pub fn App.sending(a: App) -> bool { a.states.any { s => a.now < s.tx } }
 
 pub fn App.running(a: App) -> bool { a.states.any { s => s.wanted } }
 
@@ -385,6 +415,7 @@ fn App.beacon(mut a: App, lat: f64, lon: f64, links: Vec<std.sync.Channel<Cmd>>)
     let about = a.set.about()
     if a.set.tell && !about.is_empty() { a.transmit(about, links) }
     a.rest_at = a.now + minutes(a.set.rest_every) * 60 * SECOND
+    for i in 0..a.set.ifaces.len() { if a.set.ifaces[i].hf() && a.can_send(i) { let slot = a.set.ifaces[i].slot; a.states[slot].sent = a.now; a.states[slot].owed = false } }
 }
 
 /// Reports at rest, and objects, when they are due.
@@ -394,6 +425,7 @@ fn App.regular(mut a: App, links: Vec<std.sync.Channel<Cmd>>) needs { std.sys.Cl
     if a.now < a.begun + 20 * SECOND {
         for f in a.set.ifaces { if f.send && a.states[f.slot].wanted && !a.states[f.slot].ready { return } }
     }
+    a.pay(links)
     if a.set.rest && a.now >= a.rest_at && !(a.set.track && a.motion.moving) {
         // The last GPS position counts even when the GPS is silent now.
         let place: Option<(f64, f64)> = if a.fix.ok { .Some((a.fix.lat, a.fix.lon)) } else { a.set.home() }
@@ -478,16 +510,20 @@ fn App.weigh(mut a: App) needs { std.sys.Clock } {
 /// Sends our position from the GPS while moving, and once more after stopping.
 fn App.report(mut a: App, due: aprs_core.Due, links: Vec<std.sync.Channel<Cmd>>) needs { std.sys.Clock } {
     if due is .No { return }
-    let t = a.set.sign()
-    let alt: Option<f64> = if a.fix.has_alt { .Some(a.fix.alt_m) } else { .None }
-    let head = aprs_core.course_speed(a.fix.course, if due is .Stopped { 0.0 } else { a.fix.kmh }, alt)
-    let info = aprs_core.position_info(a.fix.lat, a.fix.lon, t[0..1], t[1..2], "${head}${aprs_core.tidy(a.set.comment, 43 - head.len())}")
+    let info = a.whereabouts(due is .Stopped)
     // Radio is slow and shared: fewer reports there, but always the last one.
     let air = due is .Stopped || a.air_at == 0 || a.now + 400000000 >= a.air_at + a.set.air_gap() * SECOND
     let any = false
     for i in 0..a.set.ifaces.len() {
         if !a.can_send(i) { continue }
-        if a.set.ifaces[i].proto.radio() {
+        let slot = a.set.ifaces[i].slot
+        if a.set.ifaces[i].hf() {
+            // Where we stopped is told when the time has come, see `pay`.
+            a.states[slot].owed = due is .Stopped
+            if !hf_ripe(a.states[slot].sent, a.now) { continue }
+            a.states[slot].sent = a.now
+            a.states[slot].owed = false
+        } else if a.set.ifaces[i].proto.radio() {
             if !air { continue }
             a.air_at = a.now
         }
@@ -497,6 +533,26 @@ fn App.report(mut a: App, due: aprs_core.Due, links: Vec<std.sync.Channel<Cmd>>)
     if any { a.reports += 1; a.rest_at = a.now + minutes(a.set.rest_every) * 60 * SECOND }
 }
 
+/// Tells on short wave where we stopped, as soon as that is allowed.
+fn App.pay(mut a: App, links: Vec<std.sync.Channel<Cmd>>) needs { std.sys.Clock } {
+    for i in 0..a.set.ifaces.len() {
+        let slot = a.set.ifaces[i].slot
+        if !a.states[slot].owed || !a.can_send(i) || !a.fix.ok || !hf_ripe(a.states[slot].sent, a.now) { continue }
+        a.states[slot].sent = a.now
+        a.states[slot].owed = false
+        a.send_on(i, a.whereabouts(true), links)
+    }
+}
+
+/// Our position from the GPS as a packet.
+fn App.whereabouts(a: App, stopped: bool) -> str {
+    let t = a.set.sign()
+    let alt: Option<f64> = if a.fix.has_alt { .Some(a.fix.alt_m) } else { .None }
+    let head = aprs_core.course_speed(a.fix.course, if stopped { 0.0 } else { a.fix.kmh }, alt)
+    let info = aprs_core.position_info(a.fix.lat, a.fix.lon, t[0..1], t[1..2], "${head}${aprs_core.tidy(a.set.comment, 43 - head.len())}")
+    info
+}
+
 fn App.start(mut a: App, i: u64, links: Vec<std.sync.Channel<Cmd>>) {
     if a.call().len() < 3 { a.tab = .Setup; a.note = "Enter your callsign first"; return }
     let f = a.set.ifaces[i]
@@ -504,6 +560,7 @@ fn App.start(mut a: App, i: u64, links: Vec<std.sync.Channel<Cmd>>) {
     let chan = std.num.parse_u64(f.chan.trim()) ?? 0
     a.note = ""
     a.states[f.slot].wanted = true
+    a.states[f.slot].scope = .None
     a.begun = a.now
     let _ = links[f.slot].send(Cmd.Start { job: Job {
         proto: f.proto, serial: f.serial(), host: f.host.trim(), port: f.port.trim(), chan: (chan % 16).to_u8(), make: f.chan.trim(),
@@ -527,7 +584,7 @@ fn App.pass_on(mut a: App, i: u64, line: [u8], links: Vec<std.sync.Channel<Cmd>>
     let me = a.call()
     let own = a.set.ifaces[i].proto
     // A text-mode TNC cannot send a packet of another station.
-    if a.set.digi != "no" && (own == .Sound || own == .Kiss || own == .Agwpe || own == .Kernel) && a.can_send(i) {
+    if a.set.digi != "no" && (own == .Sound || own == .Kiss || own == .Agwpe || own == .Kernel) && a.can_send(i) && !a.set.ifaces[i].hf() {
         let mode = if a.set.digi == "wide" { aprs_core.DigiMode.Wide } else if a.set.digi == "fill" { aprs_core.DigiMode.FillIn } else { aprs_core.DigiMode.Own }
         if a.digi.take(line, me, mode, a.now) is .Some(p) { a.put(i, p, links) }
     }
@@ -667,10 +724,23 @@ fn App.tick(mut a: App, links: Vec<std.sync.Channel<Cmd>>, events: std.sync.Chan
                     if !fix.has_speed { fix.kmh = a.fix.kmh; fix.course = a.fix.course }
                     let hdop = if fix.hdop > 0.0 { fix.hdop } else { 2.0 }
                     let due = if fix.ok && fix.has_speed { a.motion.feed(fix.lat, fix.lon, fix.kmh, fix.course, hdop, a.now) } else { aprs_core.Due.No }
+                    // Below walking speed, as at a traffic light, the course means nothing.
+                    if fix.ok && fix.has_speed && a.motion.moving && fix.kmh >= 3.0 { a.heading = fix.course; a.headed = true }
                     a.fix = fix
                     a.fix_at = a.now
                     if a.set.track { a.report(due, links) }
                 }
+                .Tx { slot, ms } => a.states[slot].tx = if ms == 0 { 0 } else { a.now + ms * 1000000 }
+                .Scan { text, silent, done } => {
+                    if !text.is_empty() { a.scanned.push(text); a.scanned.sort_by { p, q => p.cmp(q) } }
+                    if silent { a.silent = true }
+                    if done { a.scanning = "" }
+                }
+                .Looking { text } => a.scanning = text
+                .Found { radio } => { a.radios.push(radio.clone()); a.radios.sort_by { p, q => p.dev.cmp(q.dev) } }
+                .Dial { slot, hz, text } => { a.states[slot].dial = hz; a.states[slot].dialled = text }
+                .Picture { slot, scope } => a.states[slot].scope = .Some(scope)
+                .Daylight { on } => { if a.daylight != on { a.daylight = on; a.dress = true } }
                 .Kept { text } => a.kept = text
                 .Old { at, line } => {
                     let behind = std.sys.Clock.wall().ns - at
@@ -684,6 +754,7 @@ fn App.tick(mut a: App, links: Vec<std.sync.Channel<Cmd>>, events: std.sync.Chan
                     any = true
                     let .Some(i) = a.iface(slot) else { continue }
                     a.states[slot].packets += 1
+                    a.states[slot].rx = a.now + 500 * 1000000
                     a.record(i, false, line)
                     a.pass_on(i, line, links)
                     let text = std.text.from_utf8_lossy(line)
@@ -708,6 +779,77 @@ fn App.tick(mut a: App, links: Vec<std.sync.Channel<Cmd>>, events: std.sync.Chan
     for info in a.due() { a.transmit(info, links) }
     a.regular(links)
     if !a.alerts.is_empty() && a.now > a.alerts_at + 10 * SECOND { a.weigh() }
+}
+
+/// A sound modem for a radio that was found: the one that has it already, one that was never set up, or a new one.
+fn App.use_radio(mut a: App, at: u64, links: Vec<std.sync.Channel<Cmd>>) {
+    if at >= a.radios.len() { return }
+    let r = a.radios[at].clone()
+    let which = a.set.ifaces.len()
+    for i in 0..a.set.ifaces.len() {
+        let f = a.set.ifaces[i]
+        if f.proto != .Sound { continue }
+        let same = !f.snd.ptt_port.is_empty() && (f.snd.ptt_port == r.port || f.snd.ptt_port == r.dev)
+        let fresh = f.snd.radio.is_empty() && f.snd.ptt == "vox" && f.host == "default" && !a.states[f.slot].wanted
+        if same { which = i; break }
+        if fresh && which == a.set.ifaces.len() { which = i }
+    }
+    if which == a.set.ifaces.len() {
+        let slot = 0u64
+        while slot < SLOTS && a.iface(slot) is .Some(_) { slot += 1 }
+        if slot == SLOTS { a.note = "There is room for ${SLOTS} interfaces"; return }
+        a.set.ifaces.push(Iface.new(slot, .Sound))
+        a.states[slot] = State { text: "stopped", ..a.states[slot].clone() }
+        a.states[slot].packets = 0
+    }
+    let slot = a.set.ifaces[which].slot
+    if a.states[slot].wanted { a.halt(slot, links) }
+    a.states[slot].scope = .None
+    a.states[slot].dial = 0
+    a.states[slot].dialled = ""
+    let f = a.set.ifaces[which].clone()
+    f.fit(r)
+    a.set.ifaces[which] = f
+    a.set.ifaces[which].folded = false
+    a.spots = true
+    // Others that were found stay on offer.
+    let _ = try a.radios.remove(at)
+    if a.radios.is_empty() { a.scanned = []; a.silent = false }
+    a.note = "${r.name} is set up. Press Save to keep it"
+}
+
+/// The look counts at once and is kept at once; other settings wait for Save.
+fn App.keep_display(mut a: App) needs { std.sys.Fs, std.sys.Env } {
+    let path = config_path()
+    if std.bytes.rfind_byte(std.bytes.of_str(path), 47u8) is .Some(cut) { let _ = try std.sys.Fs.make_dir_all(path[0..cut]) }
+    let old: Option<str> = try std.sys.Fs.read_text(path)
+    // A file that is there but cannot be read is left alone.
+    if old.is_none() && (std.sys.Fs.exists(path) ?? true) { return }
+    let _ = try std.sys.write_text(path, with_display(old ?? "", a.set))
+}
+
+/// Asks the desktop every few seconds whether it uses light colours, while told to.
+fn daylight_task(ask: std.sync.Channel<bool>, out: std.sync.Channel<Event>) needs { std.sys.Process, Native } {
+    let on = false
+    while true {
+        match ask.recv_timeout(3000 * MS) {
+            .Ok(v) => on = v
+            .Err(.Closed) => return
+            .Err(.Timeout) => {}
+        }
+        if on { let _ = out.send(Event.Daylight { on: daylight() }) }
+    }
+}
+
+fn daylight() -> bool needs { std.sys.Process, Native } {
+    if std.os.windows() { return Native.daylight() != 0 }
+    // What desktops agree on: 1 is dark, 2 is light, 0 is no wish.
+    let c = std.sys.command("gdbus")
+    c.args = ["call", "--session", "--timeout", "2", "--dest", "org.freedesktop.portal.Desktop", "--object-path", "/org/freedesktop/portal/desktop", "--method", "org.freedesktop.portal.Settings.Read", "org.freedesktop.appearance", "color-scheme"]
+    let o: Option<std.sys.Output> = try std.sys.Process.run(c)
+    let .Some(r) = move o else { return false }
+    let t = std.text.from_utf8_lossy(r.stdout)
+    t.contains("uint32 2") || t.contains("uint32 0")
 }
 
 fn config_path() -> str needs { std.sys.Env } {
@@ -735,6 +877,7 @@ fn App.update(mut a: App, move msg: Msg, links: Vec<std.sync.Channel<Cmd>>, even
                 a.set.ifaces.push(Iface.new(slot, proto))
                 a.states[slot].text = "stopped"
                 a.states[slot].packets = 0
+                a.states[slot].scope = .None
                 a.editing = slot
             }
         }
@@ -762,7 +905,7 @@ fn App.update(mut a: App, move msg: Msg, links: Vec<std.sync.Channel<Cmd>>, even
         .UsePort { path } => { if a.iface(a.editing) is .Some(i) { if a.set.ifaces[i].proto == .Sound { a.set.ifaces[i].snd.ptt_port = path } else { a.set.ifaces[i].host = path } } }
         .FindCards => { a.ears = sound_cards(false); a.mouths = sound_cards(true); if a.ears.is_empty() && a.mouths.is_empty() { a.note = "No sound card found" } }
         .Snd { key, text } => { if a.iface(a.editing) is .Some(i) { if key == "input" { a.set.ifaces[i].host = text } else { a.set.ifaces[i].snd.put(key, text) } } }
-        .SoundMode { word } => { if a.iface(a.editing) is .Some(i) { a.set.ifaces[i].snd.choose(word) } }
+        .SoundMode { word } => { if a.iface(a.editing) is .Some(i) { a.set.ifaces[i].choose(word) } }
         .Tone { which } => {
             if a.iface(a.editing) is .Some(i) {
                 if a.can_send(i) { let _ = links[a.editing].send(Cmd.Tone { which: which }) } else { a.note = "Start this interface with sending on first" }
@@ -784,6 +927,29 @@ fn App.update(mut a: App, move msg: Msg, links: Vec<std.sync.Channel<Cmd>>, even
             a.note = if r.is_ok() { "Saved" } else { "Could not save ${config_path()}" }
             if r.is_ok() { a.restart(links); a.note = "Saved"; a.apply = true }
         }
+        .Fold { slot } => {
+            if a.iface(slot) is .Some(i) {
+                a.set.ifaces[i].folded = !a.set.ifaces[i].folded
+                if a.editing == slot { a.editing = SLOTS }
+                a.keep_display()
+            }
+        }
+        .UseRadio { at } => a.use_radio(at, links)
+        // The scan itself is started in `step`, which has the channel.
+        .Scan { .. } => {}
+        .ToggleSpots => a.spots = !a.spots
+        .OwnSpot { slot, text } => { if a.iface(slot) is .Some(i) { a.set.ifaces[i].snd.freq = text } }
+        .Tune { slot, hz } => {
+            if a.iface(slot) is .Some(i) {
+                a.states[slot].dial = 0
+                a.states[slot].dialled = "Setting the radio to ${mhz(hz)} MHz"
+                let _ = links[slot].send(Cmd.Tune { snd: a.set.ifaces[i].snd.clone(), hz: hz })
+            }
+        }
+        .ClearPath { slot } => { if a.iface(slot) is .Some(i) { a.set.ifaces[i].extra = ""; a.note = "Press Save to keep it" } }
+        .ToggleSignal => a.signal = !a.signal
+        .Theme { name } => { a.set.theme = name; a.dress = true; a.keep_display() }
+        .Large { on } => { if a.set.large != on { a.set.large = on; a.dress = true; a.keep_display() } }
         .ToggleRest => { a.set.rest = !a.set.rest; a.rest_at = 0 }
         .Digi { mode } => a.set.digi = mode
         .NextMake { slot } => {
@@ -983,12 +1149,30 @@ fn decode_file(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     0u8
 }
 
-fn step(mut a: App, move m: Msg, move c: ui.Cmds<Msg>, links: Vec<std.sync.Channel<Cmd>>, events: std.sync.Channel<Event>, host: u64, jobs: std.sync.Channel<TileJob>, news: std.sync.Channel<TileNews>, recs: std.sync.Channel<Rec>, warn: std.sync.Channel<WarnJob>, warned: std.sync.Channel<WarnNews>) -> ui.Cmds<Msg> needs { std.sys.Clock, std.sys.Fs, std.sys.Env, ui.WindowHost, Native } {
+fn step(mut a: App, move m: Msg, move c: ui.Cmds<Msg>, links: Vec<std.sync.Channel<Cmd>>, events: std.sync.Channel<Event>, host: u64, jobs: std.sync.Channel<TileJob>, news: std.sync.Channel<TileNews>, recs: std.sync.Channel<Rec>, warn: std.sync.Channel<WarnJob>, warned: std.sync.Channel<WarnNews>, sky: std.sync.Channel<bool>, asks: std.sync.Channel<ScanJob>) -> ui.Cmds<Msg> needs { std.sys.Clock, std.sys.Fs, std.sys.Env, ui.WindowHost, Native } {
     // Quicker while pictures are on their way.
     if m is .Tick { c.after(std.time.millis(if a.street_view() && !a.streets.missing.is_empty() { 50 } else { 200 }), .Tick) }
     if m is .Quit { c.push(ui.Effect<Msg>.Quit) }
+    if m is .Scan { rts } {
+        if a.scanning.is_empty() {
+            let skip: Vec<str> = []
+            for f in a.set.ifaces { if f.proto != .Sound { skip.push(f.host.trim().clone()) } }
+            a.scanning = "Looking for serial ports"
+            a.radios = []
+            a.scanned = []
+            a.silent = false
+            let _ = asks.send(ScanJob { skip: skip, rts: rts })
+        }
+    }
     a.update(move m, links, events)
     a.refresh(host, jobs, news)
+    if a.dress {
+        a.dress = false
+        a.light = a.set.theme == "light" || a.set.theme == "auto" && a.daylight
+        let _ = ui.WindowHost.set_theme(host, if a.light { 1 } else { 0 })
+        let _ = ui.WindowHost.set_ui_scale(host, if a.set.large { 1200 } else { 1000 })
+        let _ = sky.send(a.set.theme == "auto")
+    }
     if a.apply {
         a.apply = false
         let _ = recs.send(Rec.Use { set: RecordSet {
@@ -1036,6 +1220,8 @@ pub fn main() -> u8 {
         let recs: std.sync.Channel<Rec> = std.sync.Channel.new(0)
         let warn: std.sync.Channel<WarnJob> = std.sync.Channel.new(0)
         let warned: std.sync.Channel<WarnNews> = std.sync.Channel.new(0)
+        let sky: std.sync.Channel<bool> = std.sync.Channel.new(0)
+        let asks: std.sync.Channel<ScanJob> = std.sync.Channel.new(0)
         let host = win.host_handle()
         app.folder = record_dir()
         let folder = app.folder.clone()
@@ -1051,10 +1237,12 @@ pub fn main() -> u8 {
             let fetcher = fork { tile_task(store, jobs, news) }
             let recorder = fork { record_task(folder, recs, events) }
             let warner = fork { warn_task("${store}/../alerts", warn, warned) }
+            let scanner = fork { scan_task(asks, events) }
+            let watcher = fork { daylight_task(sky, events) }
             let scene = ui.Scene.new<Msg>(1280.0, 800.0)
             // The first tick starts the timer, which then keeps itself going.
-            ui.dispatch_with(mut scene, mut app, .Tick, draw, { mut a, move m, move c => step(mut a, move m, move c, links, events, host, jobs, news, recs, warn, warned) })
-            win.run_with(mut scene, mut app, 16u64, draw, { mut a, move m, move c => step(mut a, move m, move c, links, events, host, jobs, news, recs, warn, warned) })
+            ui.dispatch_with(mut scene, mut app, .Tick, draw, { mut a, move m, move c => step(mut a, move m, move c, links, events, host, jobs, news, recs, warn, warned, sky, asks) })
+            win.run_with(mut scene, mut app, 16u64, draw, { mut a, move m, move c => step(mut a, move m, move c, links, events, host, jobs, news, recs, warn, warned, sky, asks) })
             for i in 0..SLOTS { let _ = links[i].send(Cmd.Quit) }
             let _ = jobs.send(TileJob.Quit)
             let _ = recs.send(Rec.Quit)
@@ -1064,6 +1252,10 @@ pub fn main() -> u8 {
             let _ = recorder.join()
             let _ = fetcher.join()
             let _ = warner.join()
+            asks.close()
+            let _ = scanner.join()
+            sky.close()
+            let _ = watcher.join()
             tasks.drain_with { move t => let _ = t.join() }
         }
         jobs.release()
@@ -1071,6 +1263,8 @@ pub fn main() -> u8 {
         recs.release()
         warn.release()
         warned.release()
+        sky.release()
+        asks.release()
         links.drain_with { move l => l.release() }
         events.release()
         0u8

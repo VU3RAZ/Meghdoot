@@ -93,6 +93,12 @@ uint64_t mg_app_dir(uint8_t *out, size_t cap) {
     return put_utf8(w, out, cap);
 }
 
+int32_t mg_daylight(void) {
+    DWORD v = 0, n = sizeof v;
+    RegGetValueA(HKEY_CURRENT_USER, "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", "AppsUseLightTheme", RRF_RT_REG_DWORD, NULL, &v, &n);
+    return v != 0;
+}
+
 // ---- Sound (waveIn and waveOut) ----
 
 #define PARTS 32
@@ -239,15 +245,39 @@ int32_t mg_ptt_line(uint64_t h, int32_t dtr, int32_t on) {
     return EscapeCommFunction((HANDLE)(uintptr_t)h, dtr ? (on ? SETDTR : CLRDTR) : (on ? SETRTS : CLRRTS)) != 0;
 }
 int32_t mg_ptt_write(uint64_t h, const uint8_t *b, size_t len) { return mg_com_write(h, b, len); }
+void mg_ptt_speed(uint64_t h, uint32_t baud) {
+    DCB d = { .DCBlength = sizeof d };
+    if (GetCommState((HANDLE)(uintptr_t)h, &d)) { d.BaudRate = baud; SetCommState((HANDLE)(uintptr_t)h, &d); }
+    PurgeComm((HANDLE)(uintptr_t)h, PURGE_RXCLEAR);
+}
+// Windows does not tell here what is behind a port; one in use cannot be opened anyway.
+uint64_t mg_plugs(uint8_t *out, size_t cap) {
+    static uint8_t names[4096];
+    size_t n = mg_com_list(names, sizeof names), at = 0;
+    for (size_t i = 0; i < n;) {
+        size_t k = i;
+        while (k < n && names[k] != '\n') k++;
+        if (k > i && at + 2 * (k - i) + 6 <= cap) {
+            memcpy(out + at, names + i, k - i); at += k - i; out[at++] = '\t';
+            memcpy(out + at, names + i, k - i); at += k - i;
+            memcpy(out + at, "\t\t0\t\n", 5); at += 5;
+        }
+        i = k + 1;
+    }
+    return at;
+}
+int64_t mg_ptt_read(uint64_t h, uint8_t *b, size_t cap) { return mg_com_read(h, b, cap); }
 void mg_ptt_close(uint64_t h) { CloseHandle((HANDLE)(uintptr_t)h); }
 
 #else
 
 // On Linux the "COM port" calls serve AX.25 interfaces of the kernel, through meghdoot-ax25.
 // To the caller such an interface looks like a KISS TNC.
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
@@ -356,6 +386,8 @@ void mg_dtr(uint64_t h, int32_t on) {
     int bit = TIOCM_DTR;
     ioctl((int)h, on ? TIOCMBIS : TIOCMBIC, &bit);
 }
+
+int32_t mg_daylight(void) { return 0; }
 
 // ---- Sound (ALSA, loaded when it is first needed) ----
 
@@ -516,6 +548,124 @@ void mg_snd_close(uint64_t h) {
 // ---- Push-to-talk ----
 
 // A serial port with both of its lines off, or a CM108 sound chip (/dev/hidraw...).
+static const struct { uint32_t n; speed_t b; } speeds[] = { {1200, B1200}, {2400, B2400}, {4800, B4800}, {9600, B9600}, {19200, B19200}, {38400, B38400}, {57600, B57600}, {115200, B115200} };
+static void set_speed(struct termios *t, uint32_t baud) {
+    for (size_t i = 0; i < sizeof speeds / sizeof *speeds; i++) if (speeds[i].n == baud) cfsetspeed(t, speeds[i].b);
+}
+void mg_ptt_speed(uint64_t h, uint32_t baud) {
+    struct termios t;
+    if (tcgetattr((int)(h - 1), &t) == 0) { set_speed(&t, baud); tcsetattr((int)(h - 1), TCSADRAIN, &t); }
+    tcflush((int)(h - 1), TCIFLUSH);
+}
+
+static int one_line(const char *dir, const char *file, char *out, size_t cap) {
+    char p[PATH_MAX + 32];
+    snprintf(p, sizeof p, "%s/%s", dir, file);
+    FILE *f = fopen(p, "re");
+    if (!f) return 0;
+    int ok = fgets(out, (int)cap, f) != NULL;
+    fclose(f);
+    if (ok) out[strcspn(out, "\r\n\t")] = 0;
+    return ok;
+}
+
+// The USB device that something in /sys/class belongs to, and the number of its interface.
+static int usb_of(const char *cls, char *dev, char *iface) {
+    char p[PATH_MAX], v[16];
+    strcpy(iface, "00");
+    if (!realpath(cls, p)) return 0;
+    for (;;) {
+        if (one_line(p, "bInterfaceNumber", v, sizeof v)) snprintf(iface, 3, "%.2s", v);
+        if (one_line(p, "idVendor", v, sizeof v)) { strcpy(dev, p); return 1; }
+        char *s = strrchr(p, '/');
+        if (!s || s == p) return 0;
+        *s = 0;
+    }
+}
+
+// Whether one of this user's programs, this one included, has the port open.
+static int held(const char *dev) {
+    DIR *all = opendir("/proc");
+    int yes = 0;
+    for (struct dirent *e; all && !yes && (e = readdir(all));) {
+        if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+        char d[300], l[700], to[300];
+        snprintf(d, sizeof d, "/proc/%s/fd", e->d_name);
+        DIR *fds = opendir(d);
+        for (struct dirent *f; fds && !yes && (f = readdir(fds));) {
+            snprintf(l, sizeof l, "%s/%s", d, f->d_name);
+            ssize_t n = readlink(l, to, sizeof to - 1);
+            if (n > 0) { to[n] = 0; yes = !strcmp(to, dev); }
+        }
+        if (fds) closedir(fds);
+    }
+    if (all) closedir(all);
+    return yes;
+}
+
+// The sound card in the same device, or at the same hub inside it. Empty when there is none or more than one.
+static void card_near(const char *usb, char *out, size_t cap) {
+    char hub[PATH_MAX], p[300], dev[PATH_MAX], no[3], id[64];
+    int n = 0;
+    strcpy(hub, usb);
+    char *s = strrchr(hub, '/');
+    if (s) *s = 0;
+    s = strrchr(hub, '/');
+    int root = !s || !strncmp(s + 1, "usb", 3);
+    out[0] = 0;
+    for (int c = 0; c < 32; c++) {
+        snprintf(p, sizeof p, "/sys/class/sound/card%d/device", c);
+        if (!usb_of(p, dev, no)) continue;
+        int same = !strcmp(dev, usb);
+        char *t = strrchr(dev, '/');
+        if (t) *t = 0;
+        if (!same && (root || strcmp(dev, hub))) continue;
+        snprintf(p, sizeof p, "/sys/class/sound/card%d", c);
+        if (one_line(p, "id", id, sizeof id)) { snprintf(out, cap, "plughw:CARD=%s,DEV=0", id); n++; }
+    }
+    if (n != 1) out[0] = 0;
+}
+
+uint64_t mg_plugs(uint8_t *out, size_t cap) {
+    struct dirent **all;
+    size_t at = 0;
+    int n = scandir("/sys/class/tty", &all, NULL, alphasort);
+    for (int i = 0; i < n; i++) {
+        const char *t = all[i]->d_name;
+        char cls[300], dev[300], name[PATH_MAX], usb[PATH_MAX], no[3], v[16] = "", p[16] = "", id[40] = "", card[100] = "", line[PATH_MAX + 600];
+        int serial = !strncmp(t, "ttyS", 4), want = serial || !strncmp(t, "ttyUSB", 6) || !strncmp(t, "ttyACM", 6);
+        if (serial) {
+            // Most of these names have no port behind them.
+            snprintf(cls, sizeof cls, "/sys/class/tty/%s", t);
+            want = one_line(cls, "type", v, sizeof v) && strcmp(v, "0");
+        }
+        if (want) {
+            snprintf(dev, sizeof dev, "/dev/%s", t);
+            strcpy(name, dev);
+            snprintf(cls, sizeof cls, "/sys/class/tty/%s/device", t);
+            if (!serial && usb_of(cls, usb, no)) {
+                one_line(usb, "idVendor", v, sizeof v);
+                one_line(usb, "idProduct", p, sizeof p);
+                snprintf(id, sizeof id, "%s:%s:%s", v, p, no);
+                card_near(usb, card, sizeof card);
+            }
+            // The name that stays the same wherever it is plugged in.
+            DIR *by = serial ? NULL : opendir("/dev/serial/by-id");
+            for (struct dirent *e; by && (e = readdir(by));) {
+                char l[600], to[PATH_MAX];
+                snprintf(l, sizeof l, "/dev/serial/by-id/%s", e->d_name);
+                if (realpath(l, to) && !strcmp(to, dev) && strlen(l) < 256) strcpy(name, l);
+            }
+            if (by) closedir(by);
+            int k = snprintf(line, sizeof line, "%s\t%s\t%s\t%d\t%s\n", name, dev, id, held(dev), card);
+            if (k > 0 && at + (size_t)k <= cap) { memcpy(out + at, line, (size_t)k); at += (size_t)k; }
+        }
+        free(all[i]);
+    }
+    if (n >= 0) free(all);
+    return at;
+}
+
 uint64_t mg_ptt_open(const uint8_t *name, size_t len, uint32_t baud) {
     char dev[256];
     strcpy(why, "the port for push-to-talk cannot be opened");
@@ -528,14 +678,13 @@ uint64_t mg_ptt_open(const uint8_t *name, size_t len, uint32_t baud) {
         // Opening raises both lines.
         int both = TIOCM_RTS | TIOCM_DTR;
         int set = ioctl(fd, TIOCMBIC, &both);
-        static const struct { uint32_t n; speed_t b; } speeds[] = { {1200, B1200}, {2400, B2400}, {4800, B4800}, {9600, B9600}, {19200, B19200}, {38400, B38400}, {57600, B57600}, {115200, B115200} };
         struct termios t;
         if (tcgetattr(fd, &t) < 0) { snprintf(why, sizeof why, "push-to-talk: this is no serial port"); close(fd); return 0; }
         cfmakeraw(&t);
         // HUPCL: both lines drop when the program ends, in whatever way.
         t.c_cflag |= CLOCAL | CREAD | HUPCL;
         t.c_cflag &= ~(tcflag_t)(CRTSCTS | CSTOPB);
-        for (size_t i = 0; i < sizeof speeds / sizeof *speeds; i++) if (speeds[i].n == baud) cfsetspeed(&t, speeds[i].b);
+        set_speed(&t, baud);
         tcsetattr(fd, TCSANOW, &t);
         // Setting the speed may raise them again.
         if (set == 0) ioctl(fd, TIOCMBIC, &both);
@@ -549,6 +698,10 @@ int32_t mg_ptt_line(uint64_t h, int32_t dtr, int32_t on) {
 }
 
 int32_t mg_ptt_write(uint64_t h, const uint8_t *b, size_t len) { return write((int)(h - 1), b, len) == (ssize_t)len; }
+int64_t mg_ptt_read(uint64_t h, uint8_t *b, size_t cap) {
+    ssize_t n = read((int)(h - 1), b, cap);
+    return n >= 0 ? n : errno == EAGAIN || errno == EINTR ? 0 : -1;
+}
 void mg_ptt_close(uint64_t h) { close((int)(h - 1)); }
 
 #endif

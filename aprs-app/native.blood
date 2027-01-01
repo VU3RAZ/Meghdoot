@@ -22,9 +22,16 @@ pub shareable extern service Native {
     fn snd_close(h: u64) -> () = "mg_snd_close"
     /// Push-to-talk.
     fn ptt_open(name: [u8], baud: u32) -> u64 = "mg_ptt_open"
+    /// Serial ports, one per line; see Plug.
+    fn plugs(mut buf: [u8]) -> u64 = "mg_plugs"
+    fn ptt_speed(h: u64, baud: u32) -> () = "mg_ptt_speed"
     fn ptt_line(h: u64, dtr: i32, on: i32) -> i32 = "mg_ptt_line"
     fn ptt_write(h: u64, bytes: [u8]) -> i32 = "mg_ptt_write"
+    /// 0 when nothing is waiting, below 0 when the port is gone.
+    fn ptt_read(h: u64, mut buf: [u8]) -> i64 = "mg_ptt_read"
     fn ptt_close(h: u64) -> () = "mg_ptt_close"
+    /// Whether Windows is set to light colours.
+    fn daylight() -> i32 = "mg_daylight"
     fn app_dir(mut buf: [u8]) -> u64 = "mg_app_dir"
 }
 

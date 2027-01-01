@@ -38,6 +38,8 @@ pub struct Iface {
     send: bool
     /// Started by the Connect button.
     on: bool
+    /// Only the state is shown.
+    folded: bool
     snd: Sound
 }
 
@@ -60,13 +62,14 @@ pub struct Sound {
     /// Percent of full scale.
     level: str
     tilt: str
-    /// "vox", "rts", "dtr", "civ", "rigctl" or "cm108".
+    /// "vox", "rts", "dtr", "civ", "rigctl", "cm108", "yaesu", "kenwood" or "ft817".
     ptt: str
     ptt_port: str
-    /// Speed of the port for CI-V.
+    /// Speed of the port for commands.
     ptt_speed: str
-    /// The radio's CI-V address in hexadecimal, or the pin of a CM108.
+    /// The radio's CI-V address in hexadecimal, the pin of a CM108, or the Kenwood command that transmits.
     ptt_arg: str
+    /// RTS or DTR the other way round; with commands: RTS on.
     flip: bool
     /// Milliseconds of flags before and after the packets.
     lead: str
@@ -75,11 +78,15 @@ pub struct Sound {
     slot: str
     persist: str
     duplex: bool
+    /// A frequency of the user's own, in MHz.
+    freq: str
+    /// The radio as the scan named it.
+    radio: str
 }
 
 pub fn Sound.default() -> Sound {
     Sound { mode: "1200", bps: "1200", mark: "1200", space: "2200", rate: "48000", decoders: "1", step: "30", ear: "mono", output: "default", mouth: "both", level: "50", tilt: "0",
-        ptt: "vox", ptt_port: "", ptt_speed: "19200", ptt_arg: "", flip: false, lead: "300", tail: "50", slot: "100", persist: "63", duplex: false }
+        ptt: "vox", ptt_port: "", ptt_speed: "19200", ptt_arg: "", flip: false, lead: "300", tail: "50", slot: "100", persist: "63", duplex: false, freq: "", radio: "" }
 }
 
 /// Takes the numbers of a mode.
@@ -108,7 +115,7 @@ pub fn Sound.get(s: Sound, k: str) -> str {
         "mode" => s.mode.clone(), "bps" => s.bps.clone(), "mark" => s.mark.clone(), "space" => s.space.clone(), "rate" => s.rate.clone(), "decoders" => s.decoders.clone()
         "step" => s.step.clone(), "ear" => s.ear.clone(), "output" => s.output.clone(), "mouth" => s.mouth.clone(), "level" => s.level.clone(), "tilt" => s.tilt.clone()
         "ptt" => s.ptt.clone(), "ptt_port" => s.ptt_port.clone(), "ptt_speed" => s.ptt_speed.clone(), "ptt_arg" => s.ptt_arg.clone(), "flip" => yes(s.flip), "lead" => s.lead.clone()
-        "tail" => s.tail.clone(), "slot" => s.slot.clone(), "persist" => s.persist.clone(), "duplex" => yes(s.duplex)
+        "tail" => s.tail.clone(), "slot" => s.slot.clone(), "persist" => s.persist.clone(), "duplex" => yes(s.duplex), "freq" => s.freq.clone(), "radio" => s.radio.clone()
         _ => ""
     }
 }
@@ -117,11 +124,11 @@ pub fn Sound.put(mut s: Sound, k: str, v: str) {
         "mode" => s.mode = v.clone(), "bps" => s.bps = v.clone(), "mark" => s.mark = v.clone(), "space" => s.space = v.clone(), "rate" => s.rate = v.clone(), "decoders" => s.decoders = v.clone()
         "step" => s.step = v.clone(), "ear" => s.ear = v.clone(), "output" => s.output = v.clone(), "mouth" => s.mouth = v.clone(), "level" => s.level = v.clone(), "tilt" => s.tilt = v.clone()
         "ptt" => s.ptt = v.clone(), "ptt_port" => s.ptt_port = v.clone(), "ptt_speed" => s.ptt_speed = v.clone(), "ptt_arg" => s.ptt_arg = v.clone(), "flip" => s.flip = v == "yes", "lead" => s.lead = v.clone()
-        "tail" => s.tail = v.clone(), "slot" => s.slot = v.clone(), "persist" => s.persist = v.clone(), "duplex" => s.duplex = v == "yes"
+        "tail" => s.tail = v.clone(), "slot" => s.slot = v.clone(), "persist" => s.persist = v.clone(), "duplex" => s.duplex = v == "yes", "freq" => s.freq = v.clone(), "radio" => s.radio = v.clone()
         _ => {}
     }
 }
-const SOUND_KEYS: [str; 22] = ["mode", "bps", "mark", "space", "rate", "decoders", "step", "ear", "output", "mouth", "level", "tilt", "ptt", "ptt_port", "ptt_speed", "ptt_arg", "flip", "lead", "tail", "slot", "persist", "duplex"]
+const SOUND_KEYS: [str; 24] = ["mode", "bps", "mark", "space", "rate", "decoders", "step", "ear", "output", "mouth", "level", "tilt", "ptt", "ptt_port", "ptt_speed", "ptt_arg", "flip", "lead", "tail", "slot", "persist", "duplex", "freq", "radio"]
 
 fn Sound.to_text(s: Sound) -> str {
     let out = ""
@@ -150,6 +157,43 @@ pub fn next_make(kind: str) -> str {
     MAKES[1].0.clone()
 }
 
+/// The digipeater path that suits most stations on VHF.
+const USUAL_PATH: str = "WIDE1-1,WIDE2-1"
+
+/// On short wave everybody hears everybody: no digipeaters there, and few reports.
+pub fn Iface.hf(f: Iface) -> bool { let s = f.snd.spec(); f.proto == .Sound && s.kind == .Afsk && s.bps <= 300 }
+
+/// Takes a mode, and the path that goes with it unless the user wrote one.
+pub fn Iface.choose(mut f: Iface, word: str) {
+    let was = f.hf()
+    f.snd.choose(word)
+    let path = std.text.ascii_upper_str(f.extra.trim().replace(" ", ""))
+    if f.hf() && (path == USUAL_PATH || path == "WIDE1-1") { f.extra = "" }
+    if was && !f.hf() && path.is_empty() { f.extra = USUAL_PATH.clone() }
+}
+
+/// Seconds between position reports on short wave, at least.
+const HF_GAP: u64 = 600
+/// Whether one may go out there again; `sent` is 0 before the first.
+pub fn hf_ripe(sent: u64, now: u64) -> bool { sent == 0 || now >= sent + HF_GAP * 1000000000 }
+
+test "manners on short wave" {
+    let f = Iface.new(0, .Sound)
+    assert !f.hf() && f.extra == USUAL_PATH
+    f.choose("300")
+    assert f.hf() && f.extra.is_empty()
+    f.choose("1200")
+    assert !f.hf() && f.extra == USUAL_PATH
+    f.extra = "VU2ABC"
+    f.choose("300")
+    assert f.extra == "VU2ABC"
+    f.choose("9600")
+    assert f.extra == "VU2ABC" && !f.hf()
+    assert !Iface.new(0, .Kiss).hf()
+    let t = 5000000000u64
+    assert hf_ripe(0, t) && !hf_ripe(t, t + 599 * 1000000000) && hf_ripe(t, t + 600 * 1000000000)
+}
+
 /// Neither a network address nor a serial port.
 pub fn Iface.local(f: Iface) -> bool { f.proto == .Kernel || f.proto == .Sound || f.proto == .Weather && f.chan == "file" }
 pub fn Iface.serial(f: Iface) -> bool { !f.local() && (f.host.trim().starts_with("/") || is_com(f.host)) }
@@ -165,7 +209,7 @@ pub fn Iface.new(slot: u64, p: Proto) -> Iface {
         .Gps => ("localhost", "2947", "")
         .Weather => ("", "2400", "")
     }
-    Iface { slot: slot, proto: p, host: host, port: port, chan: "0", extra: extra, send: false, on: true, snd: Sound.default() }
+    Iface { slot: slot, proto: p, host: host, port: port, chan: "0", extra: extra, send: false, on: true, folded: false, snd: Sound.default() }
 }
 
 /// An object of ours on the map.
@@ -217,6 +261,9 @@ pub struct Settings {
     gate_air: bool
     /// Street map from the internet when zoomed in.
     streets: bool
+    /// Colours: "dark", "light" or "auto". Large makes everything a fifth bigger.
+    theme: str
+    large: bool
     /// Send our position every so many minutes while not moving.
     rest: bool
     rest_every: str
@@ -239,12 +286,13 @@ pub struct Settings {
 
 pub fn Settings.default() -> Settings {
     Settings { call: "", lat: "", lon: "", symbol: "/-", comment: "Meghdoot",
-        operator: "", town: "", radio: "", antenna: "", watts: "", height: "", gain: "", beam: "", tell: false, track: false, air_every: "30", gate_net: false, gate_air: false, streets: true,
+        operator: "", town: "", radio: "", antenna: "", watts: "", height: "", gain: "", beam: "", tell: false, track: false, air_every: "30", gate_net: false, gate_air: false, streets: true, theme: "dark", large: false,
         rest: false, log: false, alerts: false, rest_every: "30", digi: "no", log_days: "90", db_kind: "no", db_to: "", restore: "24", alert_url: "https://sachet.ndma.gov.in/cap_public_website/rss/rss_india.xml", alert_words: "", objects: [], ifaces: [Iface.new(0, .Internet)] }
 }
 
 pub fn Settings.parse(text: str) -> Settings {
     let s = Settings.default()
+    let folded = ""
     let list: Vec<Iface> = []
     for line in text.lines() {
         let eq = std.bytes.find_byte(line, 0, line.len(), 61u8)
@@ -282,10 +330,13 @@ pub fn Settings.parse(text: str) -> Settings {
         else if k == "track" { s.track = v == "yes" }
         else if k == "air_every" { s.air_every = v }
         else if k == "tell" { s.tell = v == "yes" }
+        else if k == "theme" { s.theme = if v == "light" || v == "auto" { v } else { "dark" } }
+        else if k == "large" { s.large = v == "yes" }
         else if k == "streets" { s.streets = v == "yes" }
         // The first version knew one internet connection only.
         else if k == "host" { s.ifaces[0].host = v } else if k == "port" { s.ifaces[0].port = v }
         else if k == "filter" { s.ifaces[0].extra = v } else if k == "send" { s.ifaces[0].send = v == "yes" }
+        else if k == "folded" { folded = v.clone() }
         else if k == "iface" && list.len() < SLOTS {
             let part: Vec<str> = []
             for x in v.split("|") { part.push(x.clone()) }
@@ -293,12 +344,13 @@ pub fn Settings.parse(text: str) -> Settings {
             let .Some(p) = proto_of(part[0]) else { continue }
             list.push(Iface {
                 slot: list.len(), proto: p, host: part[1].clone(), port: part[2].clone(), chan: part[3].clone(),
-                send: part[4] == "yes", on: part[5] == "yes", extra: part[6].clone(),
+                send: part[4] == "yes", on: part[5] == "yes", folded: false, extra: part[6].clone(),
                 snd: if part.len() == 8 { Sound.parse(part[7]) } else { Sound.default() },
             })
         }
     }
     if !list.is_empty() { s.ifaces = list }
+    for w in folded.split(",") { let i = std.num.parse_u64(w.trim()) ?? SLOTS; if i < s.ifaces.len() { s.ifaces[i].folded = true } }
     s
 }
 
@@ -306,7 +358,7 @@ fn yes(v: bool) -> str { if v { "yes" } else { "no" } }
 fn plain(v: str) -> str { v.trim().replace("|", "") }
 
 pub fn Settings.to_text(s: Settings) -> str {
-    let out = "call=${s.call}\nlat=${s.lat}\nlon=${s.lon}\nsymbol=${s.symbol}\ncomment=${s.comment}\noperator=${s.operator}\ntown=${s.town}\nradio=${s.radio}\nantenna=${s.antenna}\nwatts=${s.watts}\nheight=${s.height}\ngain=${s.gain}\nbeam=${s.beam}\ntell=${yes(s.tell)}\ntrack=${yes(s.track)}\nair_every=${s.air_every}\ngate_net=${yes(s.gate_net)}\ngate_air=${yes(s.gate_air)}\nstreets=${yes(s.streets)}\n"
+    let out = "call=${s.call}\nlat=${s.lat}\nlon=${s.lon}\nsymbol=${s.symbol}\ncomment=${s.comment}\noperator=${s.operator}\ntown=${s.town}\nradio=${s.radio}\nantenna=${s.antenna}\nwatts=${s.watts}\nheight=${s.height}\ngain=${s.gain}\nbeam=${s.beam}\ntell=${yes(s.tell)}\ntrack=${yes(s.track)}\nair_every=${s.air_every}\ngate_net=${yes(s.gate_net)}\ngate_air=${yes(s.gate_air)}\nstreets=${yes(s.streets)}\n${s.display()}"
     out.push("rest_every=${s.rest_every}\ndigi=${s.digi}\nlog_days=${s.log_days}\ndb_kind=${s.db_kind}\ndb_to=${s.db_to}\nrestore=${s.restore}\nalert_url=${s.alert_url}\nalert_words=${s.alert_words}\nrest=${yes(s.rest)}\nlog=${yes(s.log)}\nalerts=${yes(s.alerts)}\n")
     for o in s.objects {
         if o.drop { continue }
@@ -316,6 +368,32 @@ pub fn Settings.to_text(s: Settings) -> str {
         out.push("iface=${f.proto.word()}|${plain(f.host)}|${plain(f.port)}|${plain(f.chan)}|${yes(f.send)}|${yes(f.on)}|${plain(f.extra)}${if f.proto == .Sound { "|${f.snd.to_text()}" } else { "" }}\n")
     }
     out
+}
+
+/// How the window looks.
+fn Settings.display(s: Settings) -> str {
+    let shut = ""
+    for i in 0..s.ifaces.len() { if s.ifaces[i].folded { shut.push("${if shut.is_empty() { "" } else { "," }}${i}") } }
+    "theme=${s.theme}\nlarge=${yes(s.large)}\nfolded=${shut}\n"
+}
+
+/// A settings file with another look and everything else as it was.
+fn with_display(file: str, s: Settings) -> str {
+    let out = ""
+    for l in file.lines() { if !l.starts_with("theme=") && !l.starts_with("large=") && !l.starts_with("folded=") { out.push("${l}\n") } }
+    out.push(s.display())
+    out
+}
+
+test "the look is kept without touching the other settings" {
+    let s = Settings { theme: "light", large: true, call: "TYPED", ..Settings.default() }
+    let t = with_display("call=VU3RAZ\ntheme=dark\niface=kiss|a|1|0|yes|no|\n", s)
+    assert t == "call=VU3RAZ\niface=kiss|a|1|0|yes|no|\ntheme=light\nlarge=yes\nfolded=\n"
+    let u = Settings.parse(t)
+    assert u.theme == "light" && u.large && u.call == "VU3RAZ"
+    let w = Settings.parse("folded=1\niface=kiss|a|1|0|yes|no|\niface=kiss|b|1|0|yes|no|\n")
+    assert !w.ifaces[0].folded && w.ifaces[1].folded && Settings.parse(w.to_text()).ifaces[1].folded
+    assert Settings.parse("theme=x").theme == "dark" && Settings.parse(s.to_text()).large
 }
 
 /// A number as typed, with a unit after it allowed ("100 W"). None when there is none.

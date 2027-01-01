@@ -285,7 +285,7 @@ struct Pair { m: Osc, s: Osc, mi: Fir, mq: Fir, si: Fir, sq: Fir, ma: Agc, sa: A
 /// Weights of the second tone: radios and their filters often favour one.
 const WEIGHTS: [f32; 5] = [0.4f32, 0.65f32, 1.0f32, 1.6f32, 2.5f32]
 
-struct Psk { osc: Osc, i: Fir, q: Fir, zi: Vec<f32>, zq: Vec<f32>, n: u64, at: f64, last: (f64, f64), mid: (f64, f64), have_mid: bool, power: f64, fit: f64, busy: bool, hdlc: Hdlc }
+struct Psk { osc: Osc, i: Fir, q: Fir, zi: Vec<f32>, zq: Vec<f32>, n: u64, at: f64, last: (f64, f64), mid: (f64, f64), have_mid: bool, power: f64, fit: f64, busy: bool, hdlc: Hdlc, dot: (f32, f32), fresh: bool }
 
 pub struct Caught {
     frame: Vec<u8>
@@ -315,6 +315,11 @@ pub struct Modem {
     peak: f32
     sum: f64
     count: u64
+    /// For the picture: the newest samples or dots, round and round, and those of the last good packet.
+    tape: Vec<(f32, f32)>
+    tape_at: u64
+    kept: Vec<(f32, f32)>
+    hold: Vec<f32>
 }
 
 /// The spec must be without fault.
@@ -347,6 +352,7 @@ pub fn Modem.new(spec: ModemSpec) -> Modem {
     Modem {
         spec: spec, thin: thin, skip: 0, fs: fs, front: Fir.new(front), pairs: pairs, slicers: slicers, psk: psk,
         base: Fir.new(low_pass((len * 2.2).round().to_u64() | 1, 0.85 / len)), base_agc: Agc.new(0.002, 0.002 / len), now: 0, wait: [], peak: 0.0f32, sum: 0.0, count: 0,
+        tape: Vec.filled<(f32, f32)>(match spec.kind { .Afsk => FFT, .Fsk => 320, _ => 160 }, (0.0f32, 0.0f32)), tape_at: 0, kept: [], hold: [],
     }
 }
 
@@ -364,7 +370,128 @@ pub fn Modem.level(mut m: Modem) -> (f64, f64) {
     out
 }
 
+/// What a picture of the signal shows, by kind of modem.
+pub struct Scope {
+    kind: Mod
+    /// AFSK: frequency in Hz and strength in dB below full scale. PSK: the phase steps as dots, 1 from the middle.
+    /// FSK: the eye, 0 to 1 across two symbols and -1 to 1 high; a point with a negative x starts a new line.
+    points: Vec<(f32, f32)>
+}
+
+const FFT: u64 = 1024
+
+fn Modem.roll(mut m: Modem, a: f32, b: f32) {
+    m.tape[m.tape_at] = (a, b)
+    m.tape_at = (m.tape_at + 1) % m.tape.len()
+}
+
+fn Modem.unrolled(m: Modem) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = []
+    for i in 0..m.tape.len() { out.push(m.tape[(m.tape_at + i) % m.tape.len()]) }
+    out
+}
+
+/// The picture of now; None when there is nothing new. Ask a few times a second.
+pub fn Modem.scope(mut m: Modem) -> Option<Scope> {
+    if m.spec.kind == .Afsk { return .Some(Scope { kind: .Afsk, points: m.spectrum() }) }
+    let live = m.busy()
+    if !live && m.kept.is_empty() { return .None }
+    // A packet that was read stays as it was; without one, the signal itself.
+    let list = if live { m.unrolled() } else { m.kept.clone() }
+    if !live { m.kept.clear() }
+    .Some(Scope { kind: m.spec.kind, points: if m.spec.kind == .Fsk { eye(list) } else { list } })
+}
+
+fn Modem.spectrum(mut m: Modem) -> Vec<(f32, f32)> {
+    let re: Vec<f32> = []
+    let im: Vec<f32> = Vec.filled<f32>(FFT, 0.0f32)
+    let all = m.unrolled()
+    for i in 0..FFT { re.push(all[i].0 * (0.5 - 0.5 * std.f64.cos(TAU * i.to_f64() / FFT.to_f64())).to_f32()) }
+    fft(mut re, mut im)
+    let out: Vec<(f32, f32)> = []
+    let top = std.num.min(std.num.max(m.spec.mark, m.spec.space) * 1.5, m.fs / 2.0)
+    let width = m.fs / FFT.to_f64()
+    let n = std.num.min((top / width).to_u64(), FFT / 2)
+    if m.hold.len() != n { m.hold = Vec.filled<f32>(n, -120.0f32) }
+    for i in 0..n {
+        // A full tone gives a quarter of the number of points.
+        let a = std.f64.hypot(re[i].to_f64(), im[i].to_f64()) * 4.0 / FFT.to_f64()
+        let db = (20.0 * std.f64.log10(a + 0.000001)).to_f32()
+        // Falls slowly, so that a short packet can be seen.
+        m.hold[i] = if db > m.hold[i] - 5.0f32 { db } else { m.hold[i] - 5.0f32 }
+        out.push(((i.to_f64() * width).to_f32(), m.hold[i]))
+    }
+    out
+}
+
+/// Fourier transform in place; the length is a power of two.
+priv fn fft(mut re: Vec<f32>, mut im: Vec<f32>) {
+    let n = re.len()
+    let j = 0u64
+    for i in 1..n {
+        let bit = n / 2
+        while j & bit != 0 { j = j ^ bit; bit = bit / 2 }
+        j = j | bit
+        if i < j {
+            let (a, b) = (re[i], im[i])
+            re[i] = re[j]
+            im[i] = im[j]
+            re[j] = a
+            im[j] = b
+        }
+    }
+    let size = 2u64
+    while size <= n {
+        for k in 0..size / 2 {
+            let (s, c) = std.f32.sin_cos((-TAU * k.to_f64() / size.to_f64()).to_f32())
+            let at = k
+            while at < n {
+                let to = at + size / 2
+                let x = re[to] * c - im[to] * s
+                let y = re[to] * s + im[to] * c
+                re[to] = re[at] - x
+                im[to] = im[at] - y
+                re[at] = re[at] + x
+                im[at] = im[at] + y
+                at += size
+            }
+        }
+        size = size * 2
+    }
+}
+
+/// Lays the signal over itself, two symbols wide. The list has the place within the symbol and the height.
+priv fn eye(list: Vec<(f32, f32)>) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = []
+    let n = list.len()
+    let peak = 0.01f32
+    for p in list { peak = std.num.max(peak, p.1.abs()) }
+    let symbol = 0u64
+    for i in 1..n - 2 {
+        let a = list[i].0 + (symbol % 2).to_f32()
+        let b = list[i + 1].0
+        let wraps = b < list[i].0 - 0.3f32
+        if i == 1 || a < 0.0f32 { out.push((-1.0f32, 0.0f32)) }
+        let end = if wraps { b + 1.0f32 + (symbol % 2).to_f32() } else { b + (symbol % 2).to_f32() }
+        let (p0, p1, p2, p3) = (list[i - 1].1, list[i].1, list[i + 1].1, list[i + 2].1)
+        // A smooth curve through the few samples each symbol has.
+        for q in 0..4u64 {
+            let t = q.to_f32() / 4.0f32
+            let y = p1 + 0.5f32 * t * (p2 - p0 + t * (2.0f32 * p0 - 5.0f32 * p1 + 4.0f32 * p2 - p3 + t * (3.0f32 * (p1 - p2) + p3 - p0)))
+            let x = a + (end - a) * t
+            if x >= 2.0f32 { break }
+            out.push((x / 2.0f32, std.f32.clamp(y * 0.85f32 / peak, -1.0f32, 1.0f32)))
+        }
+        if wraps {
+            symbol += 1
+            if symbol % 2 == 0 { out.push((-1.0f32, 0.0f32)) }
+        }
+    }
+    out
+}
+
 fn Modem.note(mut m: Modem, move f: Vec<u8>, off: f64) {
+    if m.spec.kind != .Afsk && m.wait.is_empty() { m.kept = m.unrolled() }
     for i in 0..m.wait.len() {
         if m.wait[i].frame == f { m.wait[i].by += 1; m.wait[i].sum += off; return }
     }
@@ -387,7 +514,7 @@ pub fn Modem.hear(mut m: Modem, sound: [f32]) -> Vec<Caught> {
         m.now += 1
         let v = if m.thin > 1 { m.front.out() } else { x }
         match m.spec.kind {
-            .Afsk => m.afsk(v, dp)
+            .Afsk => { m.roll(v, 0.0f32); m.afsk(v, dp) }
             .Fsk => m.fsk(v, dp)
             _ => m.phase(v)
         }
@@ -431,13 +558,14 @@ fn Modem.fsk(mut m: Modem, v: f32, dp: f32) {
             if m.slicers[k].hdlc.take(plain) is .Some(f) { m.note(f, 0.0) }
         }
     }
+    if m.slicers[1].busy { let at = m.slicers[1].at; m.roll(at, x) }
 }
 
 fn Psk.new(hz: f64, fs: f64, len: f64) -> Psk {
     let w = bump(std.num.max(len.round().to_u64(), 1), 0.2)
     let hist = (len * 2.0).to_u64() + 4
     Psk { osc: Osc.new(hz, fs), i: Fir.new(w), q: Fir.new(w), zi: Vec.filled<f32>(hist, 0.0f32), zq: Vec.filled<f32>(hist, 0.0f32),
-        n: 0, at: 0.0, last: (0.0, 0.0), mid: (0.0, 0.0), have_mid: false, power: 0.0, fit: 0.0, busy: false, hdlc: Hdlc.new() }
+        n: 0, at: 0.0, last: (0.0, 0.0), mid: (0.0, 0.0), have_mid: false, power: 0.0, fit: 0.0, busy: false, hdlc: Hdlc.new(), dot: (0.0f32, 0.0f32), fresh: false }
 }
 
 /// The filtered signal `back` samples ago.
@@ -457,7 +585,13 @@ const GRAY8: [u32; 8] = [1u32, 0u32, 2u32, 3u32, 7u32, 6u32, 4u32, 5u32]
 fn Modem.phase(mut m: Modem, v: f32) {
     let len = m.fs / m.spec.symbols()
     let kind = m.spec.kind
-    for f in m.psk.step(v, kind, len) { m.note(f.clone(), 0.0) }
+    let ready = m.psk.step(v, kind, len)
+    if m.psk.fresh {
+        m.psk.fresh = false
+        let (a, b) = m.psk.dot
+        if m.psk.busy { m.roll(a, b) }
+    }
+    for f in ready { m.note(f.clone(), 0.0) }
 }
 
 fn Psk.step(mut p: Psk, v: f32, kind: Mod, len: f64) -> Vec<Vec<u8>> {
@@ -482,6 +616,9 @@ fn Psk.step(mut p: Psk, v: f32, kind: Mod, len: f64) -> Vec<Vec<u8>> {
             let late = ((z.0 - li) * p.mid.0 + (z.1 - lq) * p.mid.1) / p.power
             p.at += std.f64.clamp(late, -1.0, 1.0) * len * (if p.busy { 0.04 } else { 0.12 })
         }
+        let scale = if p.power > 0.0000000001 { 1.0 / p.power } else { 0.0 }
+        p.dot = (std.f64.clamp((z.0 * li + z.1 * lq) * scale, -1.5, 1.5).to_f32(), std.f64.clamp((z.1 * li - z.0 * lq) * scale, -1.5, 1.5).to_f32())
+        p.fresh = true
         let turn = std.f64.atan2(z.1 * li - z.0 * lq, z.0 * li + z.1 * lq) / TAU
         let (steps, first, width): (f64, f64, u32) = match kind { .QpskA => (4.0, 0.0, 2u32), .QpskB => (4.0, 0.125, 2u32), _ => (8.0, 0.0, 3u32) }
         let exact = (turn - first + 2.0) * steps
@@ -667,6 +804,48 @@ test "noise is no signal and gives no frames" {
         dbg("${bps}: ${busy}")
         assert busy < 25
     }
+}
+
+priv fn picture(kind: Mod, bps: u64) -> Vec<(f32, f32)> {
+    let s = spec_of(kind, bps, 48000)
+    let sound = modulate(s, some_frames(2), 300, 50, 0.0)
+    let m = Modem.new(s)
+    if kind == .Afsk { let _ = m.hear(sound); return match m.scope() { .Some(x) => x.points.clone(), .None => [] } }
+    assert m.scope() is .None
+    for _ in 0..12000u64 { sound.push(0.0f32) }
+    let _ = m.hear(sound)
+    let first = m.scope()
+    // The picture of a packet is handed out once.
+    assert m.scope() is .None
+    match first { .Some(x) => x.points.clone(), .None => [] }
+}
+
+test "pictures of a signal" {
+    // The spectrum is highest at one of the tones, and low away from them.
+    let (at, best) = (0.0f32, -200.0f32)
+    for p in picture(.Afsk, 300) {
+        if p.1 > best { at = p.0; best = p.1 }
+        if p.0 < 800.0f32 { assert p.1 < -30.0f32 }
+    }
+    assert (at > 1550.0f32 && at < 1850.0f32) && best > -12.0f32 && best < 1.0f32
+    // The dots lie near the places of the four phase steps.
+    for (kind, turn) in [(Mod.QpskA, 0.0f64), (Mod.QpskB, 0.125)] {
+        let dots = picture(kind, 2400)
+        assert dots.len() == 160
+        let far = 0u64
+        for d in dots {
+            let t = (std.f64.atan2(d.1.to_f64(), d.0.to_f64()) / TAU - turn + 1.0) * 4.0
+            if (t - t.round()).abs() > 0.2 { far += 1 }
+        }
+        assert far < 8
+    }
+    // The eye is open in the middle of a symbol.
+    let (inside, seen) = (0u64, 0u64)
+    for p in picture(.Fsk, 9600) {
+        assert p.0 <= 1.0f32 && p.1.abs() <= 1.0f32
+        if (p.0 - 0.25f32).abs() < 0.02f32 || (p.0 - 0.75f32).abs() < 0.02f32 { seen += 1; if p.1.abs() < 0.2f32 { inside += 1 } }
+    }
+    assert seen > 40 && inside * 20 < seen
 }
 
 test "numbers that cannot work are refused" {

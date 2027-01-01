@@ -7,7 +7,7 @@ Package {
     ffi: .Some { value: Ffi {
         symbols: ["mg_*"]
         common: Link { c_sources: ["native/host.c"], c_flags: ["-std=c23"] }
-        windows: Link { libs: ["user32", "winmm"], ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
+        windows: Link { libs: ["user32", "winmm", "advapi32"], ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
     } }
     windows: Windows { icon: "native/meghdoot.ico", product: "Meghdoot", description: "Meghdoot APRS client and iGate", company: "VU3RAZ", copyright: "GPL version 2" }
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
